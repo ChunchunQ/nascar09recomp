@@ -1,0 +1,138 @@
+# Function boundaries the code generator gets wrong on its own.
+# Checked with the cloud build of the SDK fork on 19 Oct 2026: with this file
+# the analysis reports 0 errors.
+
+[functions]
+# this-adjustor thunk "addi r3,r3,4 ; b 0x82752750", reached only by a tail
+# branch from the vtable thunk at 0x82759BA4.
+0x82759240 = { size = 0x8 }
+
+# Pre-emptive fixes from a scan of .rdata/.data for pointers to unregistered code
+# (same kind of entries FIFA 09 needed after 'invalid or unregistered function' crashes).
+# --- this-adjustor thunks (addi r3,r3,N ; b target) found in vtables
+0x82267678 = { size = 0x8 }
+0x82430170 = { size = 0x8 }
+0x824D27E0 = { size = 0x8 }
+0x824DAEB8 = { size = 0x8 }
+0x824DBBE0 = { size = 0x8 }
+0x824E2B70 = { size = 0x8 }
+0x824E2B88 = { size = 0x8 }
+0x82752208 = { size = 0x8 }
+0x82759B98 = { size = 0x8 }
+0x8275AC10 = { size = 0x8 }
+0x8275BEA0 = { size = 0x8 }
+0x8275BEA8 = { size = 0x8 }
+0x8275BEB0 = { size = 0x8 }
+0x8275BED0 = { size = 0x8 }
+0x8275BEE8 = { size = 0x8 }
+0x8275BEF0 = { size = 0x8 }
+0x8275BEF8 = { size = 0x8 }
+# --- vtable/table entries the generator did not register (bounds left to the generator)
+0x821B2690 = {}   # ref 0x820043F4
+0x822DF090 = {}   # ref 0x82033370
+0x8233BB68 = {}   # ref 0x8203A134
+0x823782E0 = {}   # ref 0x8201AF94, 0x8203A804
+0x82421990 = {}   # ref 0x820404B8, 0x8204F824
+0x82424950 = {}   # ref 0x82052FF8
+0x82548E28 = {}   # ref 0x82073F68
+0x82574620 = {}   # ref 0x8207C4F8, 0x8207D850
+0x825BEF40 = {}   # ref 0x8208884C
+0x826020E8 = {}   # ref 0x8208B1FC, 0x8208B66C
+0x827515E8 = {}   # ref 0x821086BC, 0x82B09534
+0x827718B0 = {}   # ref 0x8210B664
+0x827ED848 = {}   # ref 0x82120F44
+0x8289D500 = {}   # ref 0x8214C27C, 0x8214D2AC
+
+# Callbacks the game passes as function pointers (lis/addi in another function); the generator
+# had merged them into the function before. 0x8244A178 crashed the first boot (19 Oct).
+0x823C54D0 = {}   # ref 0x823CEEA0
+0x8244A178 = {}   # ref 0x8244A20C
+0x8244F030 = {}   # ref 0x823D3E1C
+0x8245F3D8 = {}   # ref 0x8245F4D8
+0x82674518 = {}   # ref 0x82676AE8
+0x82725950 = {}   # ref 0x82723500
+0x82796120 = {}   # ref 0x82796D2C
+0x82796130 = {}   # ref 0x82796D38
+0x82848330 = {}   # ref 0x8245AE9C
+0x8285A648 = {}   # ref 0x82863AFC
+0x8285A658 = {}   # ref 0x82863C24
+0x8285A668 = {}   # ref 0x82863F24
+0x8285A678 = {}   # ref 0x82863F74
+0x8285A688 = {}   # ref 0x82863D04
+0x8285A698 = {}   # ref 0x82863A5C
+0x8285A6A8 = {}   # ref 0x82863FC4
+0x8285A6B8 = {}   # ref 0x82863D54
+0x8285A6C8 = {}   # ref 0x82863AAC
+0x8285A6D8 = {}   # ref 0x82864014
+0x82997CD0 = {}   # ref 0x829B0BE8
+
+# Second vtable scan (19 Oct, after the crash at 0x8237CA00): unregistered entries of pointer tables
+# that point into 2+ different functions (vtables, not jump tables), after blr/bctr/b, not branch targets.
+0x821E5E88 = {}   # vtable 0x8200A860  3d6082c4
+0x821E60B8 = {}   # vtable 0x8200AAE4  3d6082c4
+0x82220E78 = {}   # vtable 0x82010798  81630000
+0x82220E88 = {}   # vtable 0x82010784  2f040002
+0x82238FA8 = {}   # vtable 0x82013B60  7c6b1b78
+0x8223DCA0 = {}   # vtable 0x82013C8C  7c6b1b78
+0x82258DC0 = {}   # vtable 0x8201649C  81630000
+0x82259840 = {}   # vtable 0x82016424  3d6082c3
+0x82259868 = {}   # vtable 0x8203B144  39600000
+0x82260888 = {}   # vtable 0x82016D4C  81430000
+0x82265D58 = {}   # vtable 0x820181A4  3d608201
+0x822ADD28 = {}   # vtable 0x820233F4  3d408200
+0x822B1150 = {}   # vtable 0x8202369C  3d608200
+0x822D5DC0 = {}   # vtable 0x820338A4  3d6082c3
+0x822D86F8 = {}   # vtable 0x82032EE4  3d6082de
+0x822DF080 = {}   # vtable 0x82033378  3d6082c3
+0x8237CA00 = {}   # vtable 0x82016598  4bee10c8
+0x8238ADB8 = {}   # vtable 0x82AD9DBC  81630000
+0x8238B558 = {}   # vtable 0x82AD9E58  3d4082de
+0x8238B590 = {}   # vtable 0x82AD9E5C  3d4082de
+0x8238B710 = {}   # vtable 0x82AD9F10  81440000
+0x823C4A58 = {}   # vtable 0x8203FE58  80630198
+0x8243F290 = {}   # vtable 0x82AE422C  3d6082ae
+0x8243F2C8 = {}   # vtable 0x82AE4230  3d6082ae
+0x8243F300 = {}   # vtable 0x82AE4234  3d6082ae
+0x8243F338 = {}   # vtable 0x82AE4238  3d6082ae
+0x8243F370 = {}   # vtable 0x82AE423C  3d6082ae
+0x824AC8E0 = {}   # vtable 0x82067EB4  908316a8
+0x824B0678 = {}   # vtable 0x82069090  90830084
+0x824B16D0 = {}   # vtable 0x8206A6E8  81630038
+0x824B1F18 = {}   # vtable 0x82069380  7c6b1b78
+0x824B2610 = {}   # vtable 0x820694F0  80630018
+0x824B2628 = {}   # vtable 0x82069518  8063001c
+0x824B53F0 = {}   # vtable 0x82068504  8163001c
+0x824B5520 = {}   # vtable 0x82069850  80630014
+0x824B8400 = {}   # vtable 0x82069A98  8063001c
+0x824DBBC8 = {}   # vtable 0x82068C3C  7c6b1b78
+0x82513F60 = {}   # vtable 0x8206A110  3d6082de
+0x825255F8 = {}   # vtable 0x82073314  81630000
+0x8252EFD0 = {}   # vtable 0x82072CAC  80630018
+0x825383D0 = {}   # vtable 0x82073398  81630010
+0x82548E20 = {}   # vtable 0x82073F60  7c832378
+0x8266AC38 = {}   # vtable 0x820C5F9C  7c6b1b78
+0x826729F0 = {}   # vtable 0x820C6628  81630000
+0x82672A08 = {}   # vtable 0x820C6644  3863016c
+0x82672A28 = {}   # vtable 0x820C663C  3863011c
+0x82672BB8 = {}   # vtable 0x820C6690  81630040
+0x82672BD8 = {}   # vtable 0x820C6694  81630040
+0x82672BF8 = {}   # vtable 0x820C6698  81630040
+0x82672C18 = {}   # vtable 0x820C669C  81630040
+0x82672C38 = {}   # vtable 0x820C66A0  81630040
+0x82672C58 = {}   # vtable 0x820C66A4  81630040
+0x82672C78 = {}   # vtable 0x820C66A8  81630040
+0x82672C98 = {}   # vtable 0x820C66AC  81630040
+0x82672CB8 = {}   # vtable 0x820C66B0  81630040
+0x82672CD8 = {}   # vtable 0x820C66B4  81630040
+0x8274BDA0 = {}   # vtable 0x820529D4  7c6b1b78
+0x82755030 = {}   # vtable 0x82108810  8943003c
+0x82755078 = {}   # vtable 0x82108804  8943003c
+0x82859E48 = {}   # vtable 0x821272D0  81630000
+0x8285A188 = {}   # vtable 0x82127494  3d608214
+0x8285A1B0 = {}   # vtable 0x82127498  3d608214
+0x8285A1D8 = {}   # vtable 0x8212749C  3d608214
+0x8285A200 = {}   # vtable 0x821274A0  3d608214
+0x8285A628 = {}   # vtable 0x821274D4  81630000
+0x828EF760 = {}   # vtable 0x82155848  7c6b1b78
+0x82A11428 = {}   # vtable 0x821645A8  54aa063e
+0x82A11478 = {}   # vtable 0x821645B0  81630010
