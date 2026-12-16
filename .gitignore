@@ -1,0 +1,17 @@
+# Never commit game content or private data.
+*.xex
+*.xexp
+*.iso
+*.log
+*.dmp
+*.db
+*.bak
+*.bak_*
+launcher.json
+nobk-account.bin
+Game/
+generated/
+sdk/
+out/
+dist/
+__pycache__/

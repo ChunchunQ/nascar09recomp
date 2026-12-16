@@ -1,0 +1,235 @@
+# Mid-function hooks for NASCAR 09. The hook bodies live in src/nascar_hooks.h.
+# After changing this file: rexglue --force codegen nascar09_manifest.toml, then build.
+
+# Input/profile manager poll (thread 0x828D4C98 -> 0x82773650 -> 0x82773018 -> 0x82775140).
+# 0x82775140 walks a signed-in user's device list (ptr array at user+24, count at user+32)
+# and reads device->+24->+12. On 19 Oct (entering online on two PCs) an entry was NULL
+# -> "read of guest 0x00000018". Before "lwz r10,24(r11)": if the entry is bad, leave the
+# function (the map stays zero for this poll; the next poll rebuilds it).
+[[midasm_hook]]
+address = 0x82775180
+name = "Input_DeviceListGuard"
+registers = ["r11", "r28"]
+jump_address_on_true = 0x827751d4
+
+# Same device list, other readers (PC2 19 Oct 23:28: guard above fired, then the next reader
+# crashed). The list keeps a NULL entry for good when a device object fails to build (the count
+# is raised before the object is stored, 0x827753A4), so every reader must skip it.
+# sub_82774D10 (per-user update, called from 0x82773650): skip the entry.
+[[midasm_hook]]
+address = 0x82774d48
+name = "Input_EntryGuard"
+registers = ["r11"]
+jump_address_on_true = 0x82774d60
+
+# sub_82777890 (same walk as 0x82775140 over the list at +36, count +44): leave for this poll.
+[[midasm_hook]]
+address = 0x827778d0
+name = "Input_EntryGuard"
+registers = ["r11"]
+jump_address_on_true = 0x82777924
+
+# sub_82774C30 (user teardown): do not destroy a NULL entry.
+[[midasm_hook]]
+address = 0x82774c5c
+name = "Input_NullGuard"
+registers = ["r3"]
+jump_address_on_true = 0x82774c60
+
+# Frame rate: present interval (vblanks per flip) after the interval switch in sub_827D22A0.
+[[midasm_hook]]
+address = 0x827d23a8
+name = "Fps_PresentInterval"
+registers = ["r10"]
+
+# Frame rate: the 30 Hz task loops (f1 = Hz before the task constructor call).
+[[midasm_hook]]
+address = 0x822518bc
+name = "Fps_RenderLoopHz"
+registers = ["r3", "f1"]
+
+[[midasm_hook]]
+address = 0x82252dd0
+name = "Fps_SimulationLoopHz"
+registers = ["r3", "f1"]
+
+# Race clock step (fixed-step mode, 1/30) -> 1/SimulationLoop Hz. sub_82232498, stfd f13,15008(r31).
+[[midasm_hook]]
+address = 0x822325dc
+name = "Fps_RaceClockStep"
+registers = ["f13"]
+
+# 360 Hz physics loop of sub_82241970: step dt globals = 1/30 inside the loop, restored after it.
+[[midasm_hook]]
+address = 0x82241a7c
+name = "Fps_PhysLoopEnter"
+registers = ["r31"]
+
+[[midasm_hook]]
+address = 0x82241f24
+name = "Fps_PhysLoopLeave"
+registers = ["r31"]
+
+# Input/filter millisecond clock (sub_82441158 return): 1/30 s steps when the sim runs above 30 Hz.
+[[midasm_hook]]
+address = 0x82441208
+name = "Fps_InputClock"
+registers = ["r3", "r31"]
+
+# Input filters: true state on entry, smoothed position on exit (sub_82332998, sub_82333010).
+# Throttle/brake: own 30 Hz step clock (f1 = dt), a new input steps on the frame that sees it.
+[[midasm_hook]]
+address = 0x82332998
+name = "Fps_FiltEnterTB"
+registers = ["r3", "f1"]
+
+[[midasm_hook]]
+address = 0x82332b00
+name = "Fps_FiltExit"
+registers = ["r31"]
+
+[[midasm_hook]]
+address = 0x82333010
+name = "Fps_FiltEnter"
+registers = ["r3"]
+
+[[midasm_hook]]
+address = 0x82333368
+name = "Fps_FiltExit"
+registers = ["r31"]
+
+# Clutch integrator dt (sub_82337478 per physics tick, f31 = dt s): the 30 Hz burst pattern above 30 Hz.
+[[midasm_hook]]
+address = 0x82337c54
+name = "Fps_ClutchDt"
+registers = ["r31", "f31"]
+
+# Task due check (sub_823C42C8, r31 = task): online races at most 60 Hz.
+[[midasm_hook]]
+address = 0x823c4318
+name = "Fps_TaskRate"
+registers = ["r31"]
+
+# [fpsprobe] 26 Nov: call-rate probes for the 30/60 Hz physics speed investigation. Bodies: nprobe in
+# src/nascar_hooks.h; they do nothing unless NASCAR_FPS_PROBE=1. Remove after the fix.
+# SimulationLoop update (f1 = sim dt). [dualsense2] also drives the DualSense effects every sim frame (src/nascar_dualsense.h).
+[[midasm_hook]]
+address = 0x822572c8
+name = "FpsProbe_SimUpdate"
+registers = ["r3", "f1"]
+
+# player HDV step. [dualsense2] also notes the player vehicle for the DualSense effects (src/nascar_dualsense.h).
+[[midasm_hook]]
+address = 0x82364900
+name = "FpsProbe_PlayerPhys"
+registers = ["r3", "f1"]
+
+# sub_823C4BD8 return (r3 = count, r29 = this)
+[[midasm_hook]]
+address = 0x823c4c7c
+name = "FpsProbe_Ret4BD8"
+registers = ["r3", "r29"]
+
+# sub_823C4C88 return (r3 = count, r29 = this)
+[[midasm_hook]]
+address = 0x823c4d2c
+name = "FpsProbe_Ret4C88"
+registers = ["r3", "r29"]
+
+# launch probe: pad state right after XamInputGetState (sub_824492B8)
+[[midasm_hook]]
+address = 0x8244933c
+name = "FpsProbe_XInput"
+registers = ["r1", "r3", "r24"]
+
+# Skip intros (F1 > SETTINGS > Skip intros, cvar nascar_skip_intros, default on). The two boot movies go through
+# MoviePlayer::Play (sub_8232B470, r3 = player 0x82DDFE28, r4 = request, file name at r4+16). The hooks sit on those
+# two "bl" and jump over them when the setting is on: the player stays idle (state 0), which the flow reads as
+# "movie over" and goes on at once.
+#   0x8225883C Boot_FlowModule init (sub_822583E0): eas_brand_ntsc.vp6 (EA SPORTS brand movie, plays while loading)
+#   0x82257100 Intro_FlowModule tick (sub_82257058): NASCAR_ea_intro_video_PAL.vp6 (licence logos + intro video);
+#              next tick sees the idle player and calls sub_82256998 (on to the menu / PRESS START)
+# Not touched: the attract demo after idle at PRESS START (NASCAR08_Demo_Movie1.vp6, 0x822F5E14) and the movieDb
+# movies (tutorials, season previews, garage FMV).
+[[midasm_hook]]
+address = 0x8225883c
+name = "Boot_SkipIntroMovie"
+registers = ["r4"]
+jump_address_on_true = 0x82258840
+
+# [nascar] 26 Nov 16:18: skipping the intro video's Play call (0x82257100) left the game in the garage with no
+# PRESS START: the intro request carries a "finished" callback (request+580 = 0x82AD4370, vtable 0x820154B0 ->
+# sub_82253C18) that sends the UI event BootFlow / LaunchFirstScreen; with no Play it never fired. Off for good.
+# [[midasm_hook]]
+# address = 0x82257100
+# name = "Boot_SkipIntroMovie"
+# registers = ["r4"]
+# jump_address_on_true = 0x82257104
+
+# Instead the intro video now ends inside MoviePlayer::Play, through the game's own "do not play" path: at
+# 0x8232B4F8 (after the request is copied to player+8, file name at player+24; r26 = 1) jump to 0x8232B50C
+# (state = 5, r28 = 1) -> Play calls Stop (sub_8232A210), which for state 5 sets the player idle (state 0) and
+# runs the request's finished callback, exactly as when a movie ends. Only for the boot movie names (hook checks).
+[[midasm_hook]]
+address = 0x8232b4f8
+name = "Movie_EndIntroAtOnce"
+registers = ["r31"]
+jump_address_on_true = 0x8232b50c
+
+# [nascargfx] 29 Nov: the game's own graphics switches, live from F1 > SETTINGS > GAME GRAPHICS (src/nascar_gfx.h).
+# Render frame setup sub_8227CC98 (every drawn frame): before "li r4,2" right after the camera's vignette is stored
+# (0x8227D5D8) and before the first render flag source is read (0x8227D5E8). Writes the flag bytes 0x82AD4FED..F1,
+# 0x82C82680 (DOF) and, when forced, 0x82C82681 (vignette). Not a branch target (0x8227D5DC is).
+[[midasm_hook]]
+address = 0x8227d5e0
+name = "Gfx_FrameFlags"
+registers = ["r30"]
+
+# Camera -> view copy sub_82226F78 (every frame): after the cascade / DOF values were stored into the view (r31);
+# r30 = camera (0 = none). Scales the first cascade size (+0x60) and the cascade size ratio (+0x64).
+# Not a branch target (0x8222701C is).
+[[midasm_hook]]
+address = 0x82227020
+name = "Gfx_ShadowCascades"
+registers = ["r30", "r31"]
+
+# [nascarcrash] 3 Dec: intermittent start crash (write of guest 0 in zlib under the asset reader sub_824164B8):
+# the reader's output buffer comes from the game allocator sub_82400BB8 and is never checked. Hooks right after the
+# two allocator calls (before "mr r30,r3"); true = jump back to the start of the allocation block, which rebuilds
+# r3 / r4 / r5 from r18 / r28 / r15 and calls again (src/nascar_hooks.h ncrash::AllocRetry: 10 ms wait, up to 5 s).
+#   0x8241661C bl sub_82400BB8 (entry type 2) -> hook 0x82416620, retry from 0x824165FC (clrlwi. r11,r18,24)
+#   0x8241668C bl sub_82400BB8 (entry type 1) -> hook 0x82416690, retry from 0x8241666C (clrlwi. r11,r18,24)
+# A/B: environment NASCAR_ALLOC_RETRY=0 = log only.
+[[midasm_hook]]
+address = 0x82416620
+name = "Asset_AllocRetry1"
+registers = ["r3", "r15", "r18", "r28"]
+jump_address_on_true = 0x824165fc
+
+[[midasm_hook]]
+address = 0x82416690
+name = "Asset_AllocRetry2"
+registers = ["r3", "r15", "r18", "r28"]
+jump_address_on_true = 0x8241666c
+
+# [nascardest] 9 Dec: the real buffer of the start crash. For a big entry the reader inflates into the CALLER's
+# buffer, allocated in sub_8240AEA8 by r27->vtable[20] (bctrl at 0x8240B1D0) and never checked. Hook right after it;
+# true = jump back to 0x8240B1B8 (lwz r11,0(r27)), which rebuilds r3 / r4 / r5 and allocates again (src/nascar_hooks.h
+# Asset_DestAllocRetry: 10 ms wait, up to 5 s). A/B: NASCAR_ALLOC_RETRY=0 = log only.
+[[midasm_hook]]
+address = 0x8240B1D4
+name = "Asset_DestAllocRetry"
+registers = ["r1", "r3"]
+jump_address_on_true = 0x8240b1b8
+
+# [nascarpostrace] 3 Dec: crash for both players when an online race's scope is unloaded (nascar09.exe+0x15C886A,
+# write of guest 0x00807378 / 0x00807079 in the game heap's free sub_824947F8, mspace 0x82C362D0): the texture block
+# 0xADD71000 had its chunk header zeroed (ReGPU write-back in front of a tile resolve's destination; fixed in
+# third_party/ReGPU renderer.cpp [nascarpostrace]). Safety net and proof line: before "bl sub_824947F8" in the locked
+# free sub_82494E60 the chunk is checked (src/nascar_hooks.h Heap_FreeGuard); true = skip the free (leak the block).
+# A/B: environment NASCAR_FREE_GUARD=0 = log only.
+[[midasm_hook]]
+address = 0x82494e90
+name = "Heap_FreeGuard"
+registers = ["r30", "r31", "r1"]
+jump_address_on_true = 0x82494e94

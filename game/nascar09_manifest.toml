@@ -1,0 +1,12 @@
+# NASCAR 09 (Europe), Xbox 360 title 0x45410879, default.xex 11845632 bytes.
+# Codegen: rexglue --force codegen nascar09_manifest.toml
+
+[project]
+name = "nascar09"
+sdk_version = "0.10.0"
+game_root = "NASCAR 09 (Europe)"
+
+[entrypoint]
+file_path = "NASCAR 09 (Europe)/default.xex"
+out_directory_path = "generated/default"
+includes = ["nascar09_overrides.toml", "config/nascar_hooks.toml", "config/nascar_laptime.toml"]
