@@ -3,7 +3,7 @@
 //  1. the settings both the pre-game window and the F1 panel show (SETTINGS / CONTROLLER / GRAPHICS rows) and the
 //     keyboard keys;
 //  2. the glue that hands those rows to the panel (rex::kernel::xam::OnlineSocialSetSettings).
-// The panel itself (tabs, layout, pictures, the Pit Box theme) is the shared SDK's: sdk/f1-panel/xam_ui.cpp.
+// The panel itself (tabs, layout, pictures, the Pit Box theme) is the shared SDK's: f1-panel/xam_ui.cpp.
 // For reading: it uses helpers and state of the rest of nobk_setup.cpp (g_account, SaveSettings, Monitors, ...).
 
 // ---- part 1 (nobk_setup.cpp lines 434-928)
