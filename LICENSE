@@ -21,4 +21,4 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
 Third-party parts keep their own licences: third_party/ReGPU/LICENSE (MIT),
-regpu/LICENSE.Glue2GPU (MIT), regpu/fonts/*-OFL.txt (SIL Open Font License 1.1).
+regpu/LICENSE.Glue2GPU (MIT), sdk/f1-panel/LICENSE.rexglue-sdk (BSD-3, ReXGlue SDK), regpu/fonts/*-OFL.txt (SIL Open Font License 1.1).
