@@ -12,7 +12,7 @@ NASCAR 09 never came out on PC. This port translates the Xbox 360 game code to n
 
 **No game files are included:** you need your own Xbox 360 copy of NASCAR 09.
 
-![Car detail setting, original vs. every car](docs/images/car-detail.jpg)
+![NASCAR 09 title screen running on PC](docs/images/main-menu.jpg)
 
 ## Highlights
 
