@@ -940,8 +940,8 @@ inline bool AllocRetry(int site, PPCRegister& r3, PPCRegister& r15, PPCRegister&
     REXKRNL_WARN("[nascarcrash] game allocator returned 0 for asset buffer {} ({} bytes, site {}){}",
                  nhook::GuestStr(name, 64), size, site, RetryOn() ? ": waiting for memory" : " - retry off (A/B)");
   }
-  if (!RetryOn() || tries >= 500) {
-    if (tries) REXKRNL_ERROR("[nascarcrash] still 0 after {} retries (5 s): the game heap is full, not a peak", tries);
+  if (!RetryOn() || std::chrono::steady_clock::now() - first >= std::chrono::minutes(15)) {   // [nascardest2]
+    if (tries) REXKRNL_ERROR("[nascarcrash] still 0 after {} retries (15 min): the game heap is full, not a peak", tries);
     tries = 0;
     return false;
   }
@@ -987,10 +987,20 @@ bool Asset_DestAllocRetry(PPCRegister& r1, PPCRegister& r3) {
     REXKRNL_WARN("[nascardest] game allocator returned 0 for an asset destination ({} bytes){}", size,
                  ncrash::RetryOn() ? ": waiting for memory" : " - retry off (A/B)");
   }
-  if (!ncrash::RetryOn() || tries >= 3000) {
-    if (tries) REXKRNL_ERROR("[nascardest] still 0 after {} retries (30 s): the game heap is full, not a peak", tries);
+  // [nascardest2] 24 Dec 2026: 30 s was not enough either: on a first start (or the first one after an update) the shaders
+  // are compiled, the drawing stands still for as long as that takes, and only then the game gives back the memory of the
+  // boot screens this buffer needs (sub_821E6008, heap *0x82C41D64). PC2, two copies at once: 9.8 s, 22.5 s, and two
+  // crashes after 60 s. So the time is not a count of tries but 15 minutes, with a line every 10 s.
+  const auto waited = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now() - first).count();
+  if (!ncrash::RetryOn() || waited >= 900) {
+    if (tries) REXKRNL_ERROR("[nascardest] still 0 after {} retries, {} s: the game heap is full, not a peak", tries, waited);
     tries = 0;
     return false;
+  }
+  thread_local long long told = 0;
+  if (waited >= told + 10 || waited < told) {
+    if (waited >= 10) REXKRNL_INFO("[nascardest] still waiting for {} bytes, {} s (shaders are being compiled)", size, waited);
+    told = waited;
   }
   // 9 Dec 23:30: 5 s was not enough on one player's PC (a player: still 0 after 500 retries, then the
   // crash); another needed 6.6 s. Up to 30 s now: the start waits a little longer instead of crashing.
@@ -1072,4 +1082,14 @@ bool Heap_FreeGuard(PPCRegister& r30, PPCRegister& r31, PPCRegister& r1) {
                   npostrace::GuardOn() ? ": left alone (leaked)" : " - guard off (A/B): freeing anyway");
   }
   return npostrace::GuardOn();
+}
+
+// [nascarnull] 24 Dec 2026: a read of an object that is not there.
+// Race_StateMissing (0x822FEE6C, sub_822FECE8: a race stage starts): sub_821B0378 gave no race object after a room
+//    had closed (owner, 9 Dec 23:12:44: read of 0x10FC). true = go on behind the one check made with it (0x822FEE7C).
+bool Race_StateMissing(PPCRegister& r3) {
+  if (r3.u32 != 0) return false;
+  static std::atomic<int> n{0};
+  if (n++ < 20) REXKRNL_WARN("[nascarnull] race stage without a race object: check skipped");
+  return true;
 }

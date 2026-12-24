@@ -1301,6 +1301,123 @@ bool LeanFetch()
     return lean;
 }
 
+// The constant salt. NVIDIA's driver measures the constants hot shaders read and recompiles those shaders in the
+// background with the values that held still built in. With our draws the new code then goes on with those old values
+// when the game has moved on: a menu drawn with one wrong texture, text as white blocks, a white scoreboard, a black
+// scene (FIFA 07, RTX 3070, driver 621.47), until the game is restarted. It only does it while the GPU is the bottleneck
+// (its driver leaves it off when the CPU is), so it hits slow cards, high resolutions and DLSS 5 NR, and never the same
+// way twice. Turning it off (ID3D12Device6::SetBackgroundProcessingMode) needs Windows' developer mode, and discarding
+// its measurements every frame did not stop it. So no value holds still: each draw's two constant blocks go out XORed
+// with a number of that draw (renderer.cpp, constantSalt), and the shader XORs what it reads back. This rewrites the
+// finished HLSL: the blocks' members become raw_NAME (all uint4) and every use undoes the salt. Everything before this
+// step, the ports' rewriteShader hook and the debug edits included, sees the plain names.
+std::string SaltConstants(const std::string& hlsl)
+{
+    struct Name { const char* name; bool isFloat; const char* salt; };
+    static const Name kNames[] = {
+        { "vc", true, "vsalt" }, { "vb", false, "vsalt" }, { "vl", false, "vsalt" }, { "vf", false, "vsalt" }, { "vinfo", false, "vsalt" },
+        { "vpoint", true, "vsalt" }, { "vscale", true, "vsalt" }, { "voffset", true, "vsalt" }, { "vte", false, "vsalt" },
+        { "vfl", false, "vsalt" }, { "vuser", true, "vsalt" }, { "vdepth", true, "vsalt" }, { "vwide", true, "vsalt" },
+        { "vjitter", true, "vsalt" }, { "vcPrev", true, "vsaltPrev" },
+        { "pc", true, "psalt" }, { "pb", false, "psalt" }, { "pl", false, "psalt" }, { "pinfo", false, "psalt" }, { "pinfo2", true, "psalt" },
+        { "tinfo", false, "psalt" }, { "tbias", true, "psalt" },
+    };
+    const auto word = [](char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'; };
+    // (offsets in the blocks: renderer.cpp VSConstants, PSConstants. vdepth uses only its x: w is the salt, as it is.)
+    static const char kHelpers[] = "#define vsalt raw_vdepth.w\n#define psalt raw_psalt.x\n#define vsaltPrev raw_vdepthPrev.w\n"
+                                   "bool BoolConstantSalted(uint4 b[2], uint salt, uint i) { return (((b[i >> 7][(i >> 5) & 3] ^ salt) >> (i & 31)) & 1) != 0; }\n";
+    std::string out;
+    out.reserve(hlsl.size() * 5 / 4);
+    bool helpers = false;
+    // The code of [from, to): every use of a block's member undone; recursive for the index in brackets.
+    const auto rewrite = [&](const auto& self, size_t from, size_t to) -> void {
+        for (size_t i = from; i < to;)
+        {
+            if (hlsl[i] == '/' && i + 1 < to && hlsl[i + 1] == '/') // a comment, as it is
+            {
+                const size_t end = std::min(to, hlsl.find('\n', i));
+                out.append(hlsl, i, end - i);
+                i = end;
+                continue;
+            }
+            if (!word(hlsl[i]))
+            {
+                out += hlsl[i++];
+                continue;
+            }
+            size_t end = i;
+            while (end < to && word(hlsl[end]))
+                end++;
+            const std::string_view id(hlsl.data() + i, end - i);
+            if (id == "cbuffer") // a block's declaration: its members as raw uint4s
+            {
+                const size_t close = hlsl.find("};", end);
+                std::string block = hlsl.substr(i, close - i);
+                for (const Name& n : kNames)
+                    for (const char* type : { "    float4 ", "    uint4 " })
+                        for (const char* after : { "[", ";" })
+                        {
+                            const std::string was = std::string(type) + n.name + after;
+                            if (const size_t at = block.find(was); at != std::string::npos)
+                                block.replace(at, was.size(), std::string("    uint4 raw_") + n.name + after);
+                        }
+                if (block.find("raw_tbias[") != std::string::npos)
+                    block += "    uint4 raw_psalt;\n", helpers = true;
+                if (block.find("raw_vcPrev[") != std::string::npos)
+                    block += "    uint4 raw_restPrev[147];\n    uint4 raw_vdepthPrev;\n"; // the rest of last frame's VSConstants, to its vdepth
+                out += block + "};";
+                i = close + 2;
+                if (helpers) // after PSConstants, the last block
+                    out += std::string("\n") + kHelpers, helpers = false;
+                continue;
+            }
+            const Name* name = nullptr;
+            if (i == 0 || hlsl[i - 1] != '.')
+                for (const Name& n : kNames)
+                    if (id == n.name)
+                        name = &n;
+            if (id == "BoolConstant" && hlsl.compare(end, 1, "(") == 0 && (hlsl.compare(end + 1, 3, "vb,") == 0 || hlsl.compare(end + 1, 3, "pb,") == 0))
+            {
+                const bool vertex = hlsl[end + 1] == 'v';
+                out += vertex ? "BoolConstantSalted(raw_vb, vsalt," : "BoolConstantSalted(raw_pb, psalt,";
+                i = end + 4;
+                continue;
+            }
+            if (!name)
+            {
+                out.append(id);
+                i = end;
+                continue;
+            }
+            out += name->isFloat ? "asfloat(raw_" : "(raw_";
+            out += name->name;
+            if (end < to && hlsl[end] == '[')
+            {
+                size_t close = end + 1;
+                for (int depth = 1; close < to; close++)
+                    if (hlsl[close] == '[')
+                        depth++;
+                    else if (hlsl[close] == ']' && --depth == 0)
+                        break;
+                out += '[';
+                self(self, end + 1, close);
+                out += ']';
+                end = close + 1;
+            }
+            out += std::string(" ^ ") + name->salt + ")";
+            i = end;
+        }
+    };
+    rewrite(rewrite, 0, hlsl.size());
+    return out;
+}
+
+bool ConstantSalt()
+{
+    static const bool salted = getenv("REGPU_NO_CONSTANT_SALT") == nullptr;
+    return salted;
+}
+
 bool BakedVertexFetch()
 {
     static const bool baked = getenv("REGPU_DYNAMIC_VFETCH") == nullptr;

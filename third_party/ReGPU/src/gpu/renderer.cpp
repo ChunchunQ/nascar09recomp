@@ -4057,7 +4057,7 @@ bool LoadCachedBytecode(CompiledShader& cs)
         in.seekg(0);
         in.read(static_cast<char*>(cs.code->GetBufferPointer()), std::streamsize(size));
         if (!optimized && g_optimizeShaders)
-            g_optimizer.Push(cs.cacheKey, cs.pixel, cs.info.hlsl);
+            g_optimizer.Push(cs.cacheKey, cs.pixel, ConstantSalt() ? SaltConstants(cs.info.hlsl) : cs.info.hlsl);
         return true;
     }
     return false;
@@ -4184,10 +4184,11 @@ struct ShaderCompiler
         // The translated source picks its sampling form per stage (see hlsl.cpp: a vertex
         // shader cannot sample with an implicit LOD).
         const D3D_SHADER_MACRO vertexStage[] = { { "REGPU_VERTEX_STAGE", "1" }, { nullptr, nullptr } };
+        const std::string hlsl = ConstantSalt() ? SaltConstants(cs.info.hlsl) : cs.info.hlsl;
         // [mk9] DXC (optimised, still ~10x faster than fxc without optimisation) when it is beside the executable.
         const HRESULT hr = DxcAvailable()
-            ? DxcCompileHlsl(cs.info.hlsl, cs.pixel, &cs.code, &errors)
-            : D3DCompile(cs.info.hlsl.data(), cs.info.hlsl.size(), nullptr, cs.pixel ? nullptr : vertexStage, nullptr, "main",
+            ? DxcCompileHlsl(hlsl, cs.pixel, &cs.code, &errors)
+            : D3DCompile(hlsl.data(), hlsl.size(), nullptr, cs.pixel ? nullptr : vertexStage, nullptr, "main",
                   cs.pixel ? "ps_5_1" : "vs_5_1", D3DCOMPILE_SKIP_OPTIMIZATION | D3DCOMPILE_ENABLE_UNBOUNDED_DESCRIPTOR_TABLES, 0, &cs.code, &errors);
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
         if (FAILED(hr))
@@ -4202,7 +4203,7 @@ struct ShaderCompiler
             Log("renderer: %s %016llx compiled in %.0f ms (background)", cs.pixel ? "ps" : "vs", (unsigned long long)cs.hash, ms);
         WriteCacheFile(ShaderCachePath(cs.cacheKey), cs.code->GetBufferPointer(), cs.code->GetBufferSize());
         if (g_optimizeShaders && !DxcAvailable()) // (DXC's build is optimised already)
-            g_optimizer.Push(cs.cacheKey, cs.pixel, cs.info.hlsl);
+            g_optimizer.Push(cs.cacheKey, cs.pixel, ConstantSalt() ? SaltConstants(cs.info.hlsl) : cs.info.hlsl);
         cs.state.store(CompiledShader::Ready, std::memory_order_release);
     }
 } g_compiler;
@@ -4508,7 +4509,7 @@ const CompiledShader& GetShaderLocked(uint64_t hash, const std::vector<uint32_t>
             Log("debug: ps alias %016llx returns %s", (unsigned long long)hash, expr.c_str());
         }
     }
-    cs.cacheKey = Fnv(cs.info.hlsl.data(), cs.info.hlsl.size(), pixel ? 1 : 2);
+    cs.cacheKey = Fnv(cs.info.hlsl.data(), cs.info.hlsl.size(), (pixel ? 1 : 2) + (ConstantSalt() ? 2 : 0));
     if (auto b = g_bytecode.find(cs.cacheKey); b != g_bytecode.end())
     {
         cs.code = b->second;
@@ -4641,7 +4642,7 @@ const CompiledShader* MotionShaderLookup(const CompiledShader& base)
         cs.state = CompiledShader::Failed;
         return nullptr;
     }
-    cs.cacheKey = Fnv(cs.info.hlsl.data(), cs.info.hlsl.size(), source.pixel ? 1 : 2);
+    cs.cacheKey = Fnv(cs.info.hlsl.data(), cs.info.hlsl.size(), (source.pixel ? 1 : 2) + (ConstantSalt() ? 2 : 0));
     if (auto b = g_bytecode.find(cs.cacheKey); b != g_bytecode.end())
     {
         cs.code = b->second;
@@ -9115,6 +9116,28 @@ struct Hold
 } g_hold;
 
 void HoldPresent();
+// REGPU_DRIVER_OPTIMIZE=N (test tool): makes the driver do its background shader optimization on purpose, to see what it
+// breaks (hlsl.cpp, SaltConstants). It measures as hard as it can for N frames, commits what it learned, runs N frames in
+// the normal mode, and so on. In normal play this happens at some moment nobody can choose, only while the GPU is the
+// bottleneck.
+void DriverOptimization()
+{
+    static const uint32_t force = getenv("REGPU_DRIVER_OPTIMIZE") ? uint32_t(atoi(getenv("REGPU_DRIVER_OPTIMIZE"))) : 0;
+    if (!force)
+        return;
+    static ComPtr<ID3D12Device6> d6;
+    static const bool ok = SUCCEEDED(g_r.device->QueryInterface(IID_PPV_ARGS(&d6)));
+    const uint64_t phase = g_r.frame % (2 * uint64_t(force));
+    if (!ok || phase > force)
+        return; // (the normal mode)
+    const bool commit = phase == force;
+    BOOL more = FALSE;
+    const HRESULT hr = d6->SetBackgroundProcessingMode(
+        commit ? D3D12_BACKGROUND_PROCESSING_MODE_ALLOWED : D3D12_BACKGROUND_PROCESSING_MODE_ALLOW_INTRUSIVE_MEASUREMENTS,
+        commit ? D3D12_MEASUREMENTS_ACTION_COMMIT_RESULTS : D3D12_MEASUREMENTS_ACTION_KEEP_ALL, nullptr, &more);
+    if (commit)
+        Log("driver optimize: frame %llu commit %08X, wants more %d", (unsigned long long)g_r.frame, unsigned(hr), int(more));
+}
 void SubmitLists(UINT n, ID3D12CommandList* const* lists);
 
 // Spins until done() is true. Presents the overlay roughly 8 times a second once the wait
@@ -11794,7 +11817,7 @@ void DrawImpl(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
         uint32_t vte[4];
         uint32_t vfl[32][4]; // vertex fetch layout of the bound shader
         float vuser[4][4];   // the game's per-draw constants (Host::onDraw; hlsl.cpp vuser), zero by default
-        float vdepth[4];     // x: the polygon offset's constant part (hlsl.cpp vdepth)
+        float vdepth[4];     // x: the polygon offset's constant part (hlsl.cpp vdepth); w: the constant salt, as it is
         float vwide[4];      // x: Hor+ factor (see hlsl.cpp)
         float vjitter[4];     // motion-vector variants: this frame's jitter (NDC)
     };
@@ -11807,7 +11830,9 @@ void DrawImpl(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
         float info2[4];
         uint32_t tinfo[32][4];
         float tbias[32][4];
+        uint32_t salt[4]; // x: the constant salt, as it is
     };
+    static_assert(offsetof(VSConstants, vdepth) == (256 + 147) * 16); // (SaltConstants reads last frame's salt there)
     const UINT64 vsOffset = RingAlloc(sizeof(VSConstants)), psOffset = RingAlloc(sizeof(PSConstants));
     if (vsOffset == ~0ull || psOffset == ~0ull)
     {
@@ -11826,7 +11851,14 @@ void DrawImpl(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
     // Not in low performance mode (Config::lowPerformance): on an old CPU (FM2 on an FX-8350) the
     // block copies cost more than the scattered writes they replace. REGPU_CONSTANTS_IN_RING=1 too.
     LiveSwitch &inRingSwitch = g_sw_REGPU_CONSTANTS_IN_RING;
-    const bool inRing = inRingSwitch || regpu::GetConfig().lowPerformance;
+    // With the constant salt the block goes through the cached copy always.
+    const bool inRing = !ConstantSalt() && (inRingSwitch || regpu::GetConfig().lowPerformance);
+    // The constant salt (hlsl.cpp, SaltConstants): another number for every draw.
+    static LiveSwitch noConstantSalt("REGPU_NO_CONSTANT_SALT");
+    static std::atomic<uint32_t> saltSeed{ 0x5A17u };
+    thread_local uint32_t saltCount = saltSeed.fetch_add(0x9E3779B9u);
+    const uint32_t constantSalt = ConstantSalt() && !noConstantSalt ? (saltCount += 0x6D2B79F5u) : 0;
+    const __m128i saltBlock = _mm_set1_epi32(int(constantSalt));
     auto* vc = inRing ? vcRing : &vcStage;
     auto* pc = inRing ? pcRing : &pcStage;
     const bool hooked = regpu::GetHost().onDraw && (vs.tag || ps.tag); // onDraw reads and writes vc->c
@@ -11853,22 +11885,22 @@ void DrawImpl(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
         // Only the constants each shader reads (by its mask; the game's onDraw hook may read any).
         // REGPU_CONSTANTS_BY_COUNT copies all up to the highest one again (A/B).
         LiveSwitch &byCount = g_sw_REGPU_CONSTANTS_BY_COUNT;
-        auto copy = [&](__m128i* dst, const __m128i* from, const std::array<uint64_t, 4>& mask, uint32_t n, bool all) {
+        auto copy = [&](__m128i* dst, const __m128i* from, const std::array<uint64_t, 4>& mask, uint32_t n, bool all, __m128i salt) {
             if (all || byCount)
             {
                 for (uint32_t i = 0; i < n; i++)
-                    _mm_storeu_si128(dst + i, _mm_shuffle_epi8(_mm_loadu_si128(from + i), swap));
+                    _mm_storeu_si128(dst + i, _mm_xor_si128(_mm_shuffle_epi8(_mm_loadu_si128(from + i), swap), salt));
                 return;
             }
             for (uint32_t w = 0; w < 4; w++)
                 for (uint64_t bits = mask[w]; bits; bits &= bits - 1)
                 {
                     const uint32_t i = w * 64 + uint32_t(_tzcnt_u64(bits));
-                    _mm_storeu_si128(dst + i, _mm_shuffle_epi8(_mm_loadu_si128(from + i), swap));
+                    _mm_storeu_si128(dst + i, _mm_xor_si128(_mm_shuffle_epi8(_mm_loadu_si128(from + i), swap), salt));
                 }
         };
-        copy(dv, src, vs.info.constantMask, nv, allConstants || hooked);
-        copy(dp, src + 256, ps.info.constantMask, np, allConstants || hooked);
+        copy(dv, src, vs.info.constantMask, nv, allConstants || hooked, hooked && !inRing ? _mm_setzero_si128() : saltBlock); // (the cached copy: salted by put)
+        copy(dp, src + 256, ps.info.constantMask, np, allConstants || hooked, saltBlock);
         static LiveSwitch motionByOccurrence("REGPU_MOTION_BY_OCCURRENCE"); // [nascar] ReGPU's own match (A/B)
         if (motion && !motionByOccurrence)
         {
@@ -13033,9 +13065,11 @@ void DrawImpl(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
         // REGPU_FULL_CONSTANT_BLOCKS=1 copies the whole blocks (A/B).
         LiveSwitch &fullBlocks = g_sw_REGPU_FULL_CONSTANT_BLOCKS;
         const size_t vsFrom = hooked ? 0 : offsetof(VSConstants, b), psFrom = offsetof(PSConstants, b);
-        auto put = [](void* ring, const void* stage, size_t from, size_t to) {
-            if (to > from)
-                memcpy(static_cast<uint8_t*>(ring) + from, static_cast<const uint8_t*>(stage) + from, to - from);
+        auto put = [saltBlock](void* ring, const void* stage, size_t from, size_t to) {
+            auto* dst = reinterpret_cast<__m128i*>(static_cast<uint8_t*>(ring) + from);
+            const auto* src = reinterpret_cast<const __m128i*>(static_cast<const uint8_t*>(stage) + from);
+            for (size_t n = to > from ? (to - from) / 16 : 0; n; n--) // (whole float4s)
+                _mm_storeu_si128(dst++, _mm_xor_si128(_mm_loadu_si128(src++), saltBlock));
         };
         if (fullBlocks)
         {
@@ -13058,6 +13092,11 @@ void DrawImpl(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
             put(pcRing, pc, offsetof(PSConstants, tinfo), offsetof(PSConstants, tinfo) + slots * sizeof(pc->tinfo[0]));
             put(pcRing, pc, offsetof(PSConstants, tbias), offsetof(PSConstants, tbias) + slots * sizeof(pc->tbias[0]));
         }
+    }
+    if (ConstantSalt())
+    {
+        memcpy(&vcRing->vdepth[3], &constantSalt, 4);
+        pcRing->salt[0] = constantSalt;
     }
     C().list->SetGraphicsRootConstantBufferView(0, f.ring->GetGPUVirtualAddress() + vsOffset);
     C().list->SetGraphicsRootConstantBufferView(1, f.ring->GetGPUVirtualAddress() + psOffset);
@@ -13235,7 +13274,11 @@ void DrawImpl(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
             gpureg::Get(RB_DEPTHCONTROL), gpureg::Get(RB_STENCILREFMASK), gpureg::Get(RB_COLORCONTROL), gpureg::Get(PA_SU_SC_MODE_CNTL));
         for (uint32_t c = 0; c < 256; c++)
             if (c == 0 || c == 1 || c == 5 || c == 6 || c == 7 || c == 14 || c == 22 || c == 254 || c == 255 || ((ps.info.constantMask[c >> 6] >> (c & 63)) & 1))
-                Log("    pc%u = %g %g %g %g", c, pcRing->c[c][0], pcRing->c[c][1], pcRing->c[c][2], pcRing->c[c][3]); // (and every one the pixel shader reads)
+            {
+                float v[4]; // (and every one the pixel shader reads)
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(v), _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(pcRing->c[c])), saltBlock));
+                Log("    pc%u = %g %g %g %g", c, v[0], v[1], v[2], v[3]);
+            }
     }
     // A draw inside an occlusion query is also drawn with the depth test always passing, in a query of
     // its own: the samples it covers, the console's Total (a game fades a light flare by the share that
@@ -14274,6 +14317,7 @@ void RendererOnSwapImpl(uint64_t frameNumber, uint32_t frontBuffer)
     }
     else if (presenting)
         PresenterPresent();
+    DriverOptimization();
     Frame().fence = g_r.nextFence++;
     g_r.queue->Signal(g_r.fence.Get(), Frame().fence);
     overwrite::EndFrame(g_r.frameIndex, Frame().fence, g_r.frame);

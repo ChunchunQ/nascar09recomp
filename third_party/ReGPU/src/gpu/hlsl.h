@@ -86,6 +86,10 @@ bool TranslateVertexFetchLayout(const ucode::Shader& shader, TranslatedShader& o
 // unpacking (FM2 port: 12.7 -> 10.0 ms of GPU time a frame on a GTX 970), at the cost of each patched
 // copy of a shader compiling on its own. REGPU_DYNAMIC_VFETCH=1 reads them from the constants instead.
 bool BakedVertexFetch();
+// The constant blocks XORed with a number per draw, against a driver that builds constants into shaders (hlsl.cpp).
+// REGPU_NO_CONSTANT_SALT=1 at start: neither; live: the shaders undo a salt of 0 (the values hold still again, A/B).
+bool ConstantSalt();
+std::string SaltConstants(const std::string& hlsl); // the finished HLSL, reading the salted blocks
 
 // Shared HLSL declarations both stages compile against.
 const char* HlslPreamble();

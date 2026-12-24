@@ -233,3 +233,10 @@ address = 0x82494e90
 name = "Heap_FreeGuard"
 registers = ["r30", "r31", "r1"]
 jump_address_on_true = 0x82494e94
+
+# [nascarnull] a race stage starts without a race object
+[[midasm_hook]]
+address = 0x822fee6c
+name = "Race_StateMissing"
+registers = ["r3"]
+jump_address_on_true = 0x822fee7c
