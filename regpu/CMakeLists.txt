@@ -8,12 +8,12 @@ project(rexgpu_regpu CXX)
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-# The ReXGlue SDK source the game's .\sdk was built from (headers, SIMDe): SvR's tree, next to this
-# folder; else the installed .\sdk (same headers).
+# The ReXGlue SDK source the game's .\sdk was built from (headers, SIMDe): third_party\rexglue-sdk; else the
+# installed .\sdk (same headers).
 set(NASCAR_REXGLUE_SRC "" CACHE PATH "ReXGlue SDK source the game's .\\sdk was built from (empty: search)")
 set(_nascar_rexglue "${NASCAR_REXGLUE_SRC}")
 if(NOT EXISTS "${_nascar_rexglue}/include/rex/ppc/context.h")
-    foreach(_c "${CMAKE_CURRENT_SOURCE_DIR}/../../svr2009-recomp/third_party/rexglue-sdk"
+    foreach(_c "${CMAKE_CURRENT_SOURCE_DIR}/../third_party/rexglue-sdk" "${CMAKE_CURRENT_SOURCE_DIR}/../sdk")
         if(EXISTS "${_c}/include/rex/ppc/context.h")
             set(_nascar_rexglue "${_c}")
             break()

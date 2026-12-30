@@ -2,12 +2,12 @@
 // [dualsense2] NASCAR 09: DualSense adaptive triggers and crisp rumble pulses driven by the player's car, the way
 // racing games do it (brake firmer than the gas, the brake pulses when the wheels lock, the gas buzzes on wheelspin
 // and knocks lightly at the rev limiter). F1 > CONTROLLER > DUALSENSE > Adaptive triggers (cvar
-// nascar_dualsense_triggers on / off, src/online/nobk_setup.cpp -> g_nascar_ds_triggers).
+// nascar_dualsense_triggers on / off, src/offline/offline_setup.cpp -> g_nascar_ds_triggers).
 //
 // Driven from two existing hooks (nascar_hooks.h, config/nascar_hooks.toml; no new codegen entries):
 //  FpsProbe_PlayerPhys (sub_82364900 entry, the player vehicle's physics step)  -> ndsx::NotePlayer(r3)
 //  FpsProbe_SimUpdate  (sub_822572C8 entry, once per simulation frame)        -> ndsx::Tick()
-// The SDK (rex/input/sdl/dualsense.h, [dualsense2]) applies the effects to every DualSense. Its 250 ms lease ends
+// The SDK (rex/input/sdl/dualsense.h, [dualsense2]; our addition to the SDK, not in upstream: without it this file does nothing) applies the effects to every DualSense. Its 250 ms lease ends
 // them by itself when the race stops (menus, pause, replays, loading): the trigger cvars ("off") apply again.
 // The game's own rumble is kept; the pulses go on top (SDK: larger of the two per motor, Vibration and Rumble rows).
 //
@@ -34,10 +34,11 @@
 #include <cstring>
 #include <string>
 
+#if __has_include(<rex/input/sdl/dualsense.h>)
 #include <rex/input/sdl/dualsense.h>
 #include <rex/logging.h>
 
-// F1 > CONTROLLER > Adaptive triggers (src/online/nobk_setup.cpp, ApplyDualSenseTriggers).
+// F1 > CONTROLLER > Adaptive triggers (src/offline/offline_setup.cpp, ApplyDualSenseTriggers).
 extern std::atomic<bool> g_nascar_ds_triggers;
 
 namespace ndsx {
@@ -250,3 +251,10 @@ inline void Tick() {
 }
 
 }  // namespace ndsx
+
+#else   // the SDK has no DualSense effects
+namespace ndsx {
+inline void NotePlayer(uint32_t) {}
+inline void Tick() {}
+}  // namespace ndsx
+#endif

@@ -22,10 +22,10 @@
 #include <rex/ppc/context.h>
 #include <rex/system/kernel_state.h>
 
-// [nascar] 26 Nov (live frame rate): F1 > SETTINGS > Frame rate (src/online/nobk_setup.cpp). The hooks read it
+// [nascar] 26 Nov (live frame rate): F1 > SETTINGS > Frame rate (src/offline/offline_setup.cpp). The hooks read it
 // directly (an int: no registry lookup on the task due check).
 REXCVAR_DECLARE(int32_t, nascar_fps);
-// F1 > SETTINGS > Skip intros (src/online/nobk_setup.cpp): Boot_SkipIntroMovie below.
+// F1 > SETTINGS > Skip intros (src/offline/offline_setup.cpp): Boot_SkipIntroMovie below.
 REXCVAR_DECLARE(bool, nascar_skip_intros);
 
 namespace nhook {

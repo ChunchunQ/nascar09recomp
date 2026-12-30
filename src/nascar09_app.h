@@ -1,6 +1,5 @@
 #pragma once
-// NASCAR 09 PC app. Kept close to the FIFA 09 app (fifa09_app.h) so the same
-// launcher flags work: --graphics_api, F2 display info, FPS counter.
+// NASCAR 09 PC app: ReGPU renderer, crash reports, F2 display info. Paths and settings: src/offline.
 
 #include <atomic>
 #include <chrono>
@@ -15,8 +14,6 @@
 #include <imgui.h>
 
 #include <rex/cvar.h>
-#include <rex/filesystem.h>  // [pitbox] fonts\ beside the exe
-#include <rex/input/input_system.h>  // [nascar] the setup screen reads the pad
 #include <rex/perf/counter.h>
 #include <rex/rex_app.h>
 #include <rex/runtime.h>
@@ -24,7 +21,7 @@
 #include <rex/ui/imgui_dialog.h>
 #include <rex/ui/keybinds.h>
 #include <rex/ui/presenter.h>
-#include <rex/ui/windowed_app_context.h>  // [nascar] QuitFromUIThread (setup screen QUIT)
+#include <rex/ui/windowed_app_context.h>
 
 #include <rex/ui/imgui_drawer.h>  // [nascar] ReGPU overlay (OnCreateImmediateDrawer)
 #include <rex/logging.h>
@@ -40,12 +37,11 @@
 
 #include "crash_handler.h"
 #include "nascar_hooks.h"
-#include "nascar_laptime.h"   // [nascar] 26 Nov: lap timing for the race report (config/nascar_laptime.toml)
-#include "online/nobk_setup.h"  // [nascar] no launcher: paths, settings, NOBK.Online sign-in (from MK9)
+#include "offline/offline_setup.h"  // paths, settings
 
-// [nascardeck] [quitwd] (from mk9-pc) Quitting from the F1 panel froze MK9 on the Steam Deck (owner, 30 Nov: the game
-// had to be closed from Steam): if the shutdown is not over 4 s after it began, the process ends at once (settings
-// and the sign-in are saved as they change, nothing is lost).
+// [nascardeck] [quitwd] Quitting froze another port on the Steam Deck (the game
+// had to be closed from Steam): if the shutdown is not over 4 s after it began, the process ends at once (they
+// are saved as they change, nothing is lost).
 inline void StartQuitWatchdog() {
   std::thread([] {
     std::this_thread::sleep_for(std::chrono::seconds(4));
@@ -53,15 +49,6 @@ inline void StartQuitWatchdog() {
     std::_Exit(0);
   }).detach();
 }
-
-struct ImFont;
-struct ImFontAtlas;
-// [nascar] SDK (xam_ui.cpp): the F1 panel's fonts; exported by rexruntime, no public header.
-namespace rex::kernel::xam { void OnlineSocialSetFonts(ImFont* body, ImFont* title); }
-
-REXCVAR_DEFINE_STRING(graphics_api, "any", "GPU",
-                      "Graphics backend for the GPU plugin: any, d3d12, vulkan")
-    .allowed({"any", "d3d12", "vulkan"});
 
 // F2: window size, size of the image the game presents, scale cvars.
 class DisplayInfoDialog : public rex::ui::ImGuiDialog {
@@ -94,7 +81,7 @@ class DisplayInfoDialog : public rex::ui::ImGuiDialog {
       }
       ImGui::Separator();
       ImGui::Text("resolution_scale: %s", Flag("resolution_scale").c_str());
-      ImGui::Text("graphics_api:     %s", Flag("graphics_api").c_str());
+      ImGui::Text("nascar_fps:       %s", Flag("nascar_fps").c_str());
     }
     ImGui::End();
   }
@@ -118,74 +105,19 @@ class Nascar09App : public rex::ReXApp {
     return std::unique_ptr<Nascar09App>(new Nascar09App(ctx, "nascar09", PPCImageConfig));
   }
 
-  // [nascar] No launcher: <root>\Game, <root>\userdata, nascar09.toml and run.log (src/online/nobk_setup.cpp).
-  // Test / dev starts (--game_data_root / --online_enabled=true on the command line, or
-  // --nascar_skip_setup=true) keep the SDK's paths and skip the setup and sign-in.
-  // [f1v2] CrashHandler (crash.txt + message box) first, from here (the earliest hook): nascar::ConfigurePaths then
-  // installs the minidump reports (crash\nascar09_<time>.dmp / .txt), which run first and chain to it.
+  // <folder of nascar09.exe>\Game, \userdata, nascar09.toml and the log (src/offline/offline_setup.cpp).
   void OnConfigurePaths(rex::PathConfig& paths) override {
-    nascar09::CrashHandler::Install();
+    nascar09::CrashHandler::Install();   // crash.txt + message box, from the earliest hook
     nascar::ConfigurePaths(paths);
   }
 
   void OnPreSetup(rex::RuntimeConfig& config) override {
-    // [nascar] Player start (no --gpu_plugin, i.e. not run.ps1 / online-test.ps1): ReGPU (owner, 25 Nov: the
-    // renderer of every port; also the Steam Deck path through Proton), D3D12. ReGPU draws NASCAR's tiled 3D
-    // since 25 Nov 15:50. Xenos-only flags below are kept for `--gpu_plugin=xenos` starts and ignored by ReGPU.
-    // Env NASCAR_RENDERER=xenos = the old reference renderer.
-    if (config.gpu_plugin.empty()) {
-      const char* r = std::getenv("NASCAR_RENDERER");
-      config.gpu_plugin = (r && std::string(r) == "xenos") ? "xenos" : "regpu";
-      if (REXCVAR_GET(graphics_api) == "any") rex::cvar::SetFlagByName("graphics_api", "d3d12");
-      rex::cvar::SetFlagByName("readback_resolve", "fast");
-      rex::cvar::SetFlagByName("resolution_scale", "1");
-      rex::cvar::SetFlagByName("present_effect", "bilinear");
-      rex::cvar::SetFlagByName("anisotropic_override", "5");
-      rex::cvar::SetFlagByName("edram_ownership_no_wrap", "true");
-      rex::cvar::SetFlagByName("vsync", "true");
-      rex::cvar::SetFlagByName("video_mode_refresh_rate", "60");
-    }
-    std::string api = REXCVAR_GET(graphics_api);
-    if (api != "any" && !config.gpu_plugin.empty())
-      config.graphics = rex::system::LoadGpuPlugin(config.gpu_plugin, api);
-    // [pitbox] F1 panel look: NASCAR 09's own menus (SDK xam_ui.cpp, PanelTheme "pitbox")
-    rex::cvar::SetFlagByName("online_panel_theme", "pitbox");
-    // [nascar] the saved NOBK.Online sign-in, the pre-game window when needed, 60 Hz (nobk_setup.cpp)
+    // [wildcall] with an SDK that has it: a call through a freed object is logged and skipped, not fatal
+    if (const char* w = std::getenv("NASCAR_WILDCALL"); !(w && *w == '0'))
+      rex::cvar::SetFlagByName("skip_wild_indirect_call", "true");
     nascar::ApplyStartSettings(config);
   }
 
-  // [nascar] F1 panel + setup screen fonts: Bahnschrift (Segoe UI / Arial) body, Barlow Condensed titles (fonts\).
-  void OnConfigureFonts(ImFontAtlas* atlas) override {
-    ImFont* body = nullptr;
-    ImFont* title = nullptr;
-    nascar::LoadUiFonts(atlas, &body, &title);
-    nascar::SetSetupFonts(body, title);
-    // [pitbox] the F1 panel in Fira Sans (fonts\, SIL OFL 1.1): Bold body, ExtraBold Italic titles / tabs /
-    // wordmark. A missing file keeps the setup screen's font for that part.
-    ImFont* panel_body = LoadPanelFont(atlas, "FiraSans-Bold.ttf");
-    ImFont* panel_title = LoadPanelFont(atlas, "FiraSans-ExtraBoldItalic.ttf");
-    rex::kernel::xam::OnlineSocialSetFonts(panel_body ? panel_body : body, panel_title ? panel_title : title);
-    REXLOG_INFO("F1 panel fonts: body {}, title {}", panel_body ? "Fira Sans Bold" : "setup",
-                panel_title ? "Fira Sans ExtraBold Italic" : "setup");
-  }
-
-  static ImFont* LoadPanelFont(ImFontAtlas* atlas, const char* file) {
-    static const ImWchar ranges[] = {0x0020, 0x017F, 0};  // Latin, Latin-1, Latin Extended-A (Turkish names)
-    // [rules29] [resources] resources\fonts (package layout, F1_SYSTEM.md 11, as mk9-pc); fonts\ beside the exe for
-    // older folders and the development output
-    const std::filesystem::path exe_dir = rex::filesystem::GetExecutableFolder();
-    std::error_code ec;
-    std::filesystem::path path = exe_dir / "resources" / "fonts" / file;
-    if (!std::filesystem::exists(path, ec)) path = exe_dir / "fonts" / file;
-    if (!std::filesystem::exists(path, ec)) return nullptr;
-    ImFontConfig cfg;
-    cfg.OversampleH = 2;
-    cfg.OversampleV = 2;
-    const auto u8 = path.u8string();  // ImGui opens UTF-8 paths (wide on Windows)
-    return atlas->AddFontFromFileTTF(reinterpret_cast<const char*>(u8.c_str()), 48.0f, &cfg, ranges);
-  }
-
-  // [nascar] the game files picked on the pre-game screen, when none were found
   std::optional<rex::PathConfig> OnFinalizePaths(const rex::PathConfig& defaults,
                                                  std::function<void(rex::PathConfig)> resume) override {
     (void)resume;
@@ -208,13 +140,6 @@ class Nascar09App : public rex::ReXApp {
   }
 
   void OnCreateDialogs(rex::ui::ImGuiDrawer* drawer) override {
-    // [nascar] the setup / sign-in screen when needed (no pre-game window) and the F1 panel's SETTINGS tab
-    nascar::CreateSetupUi(
-        drawer,
-        [this]() -> rex::input::InputSystem* {
-          return runtime() ? static_cast<rex::input::InputSystem*>(runtime()->input_system()) : nullptr;
-        },
-        [this] { app_context().QuitFromUIThread(); });
     rex::ui::RegisterBind("bind_display_info", "F2", "Toggle display info", [this, drawer] {
       if (display_info_) {
         display_info_.reset();
@@ -238,7 +163,7 @@ class Nascar09App : public rex::ReXApp {
 
 #if defined(_WIN32)
   // [nascar] (from MK9) ReGPU (rexgpu-regpu.dll) has no ReXGlue presenter: its own drawer records the ImGui
-  // overlays (F1 panel, setup screen, toasts) on the UI thread and ReGPU's Present draws the latest one.
+  // overlays (F2 display info) on the UI thread and ReGPU's Present draws the latest one.
   std::unique_ptr<rex::ui::ImmediateDrawer> OnCreateImmediateDrawer() override {
     HMODULE regpu = GetModuleHandleW(L"rexgpu-regpu.dll");
     if (!regpu)
@@ -250,7 +175,7 @@ class Nascar09App : public rex::ReXApp {
         reinterpret_cast<SetCallbackFn>(GetProcAddress(regpu, "nascar_regpu_set_overlay_callback"));
     overlay_capture_ = reinterpret_cast<CaptureFn>(GetProcAddress(regpu, "nascar_regpu_overlay_capture"));
     if (!create || !set_callback || !overlay_capture_) {
-      REXLOG_WARN("ReGPU overlay exports missing: no F1 panel");
+      REXLOG_WARN("ReGPU overlay exports missing: no F2 display info");
       return nullptr;
     }
     std::unique_ptr<rex::ui::ImmediateDrawer> drawer(create());
@@ -268,7 +193,7 @@ class Nascar09App : public rex::ReXApp {
 
   // ReGPU's Present thread: says whether anything is to be drawn and records the next frame on the UI thread.
   static bool OverlayAtPresent(void* user, uint32_t w, uint32_t h) {
-    nascar::NotePresent();  // the Show FPS corner counts presented frames
+    nascar::NotePresent();  // button icons
     auto* app = static_cast<Nascar09App*>(user);
     if (!app->overlay_drawer_ || !app->imgui_drawer() || !app->imgui_drawer()->HasDialogs())
       return false;

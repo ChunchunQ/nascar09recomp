@@ -1,0 +1,12 @@
+# NASCAR 09 (Europe), Xbox 360 title 45410879, default.xex 11845632 bytes.
+# assets\default.xex: from your own disc (BUILDING.md). No game files in git.
+
+[project]
+name = "nascar09"
+sdk_version = "0.10.0"
+game_root = "assets"
+
+[entrypoint]
+file_path = "assets/default.xex"
+out_directory_path = "generated/default"
+includes = ["config/nascar09_overrides.toml", "config/nascar_hooks.toml"]

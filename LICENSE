@@ -20,5 +20,13 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-Third-party parts keep their own licences: third_party/ReGPU/LICENSE (MIT),
-regpu/LICENSE.Glue2GPU (MIT), f1-panel/LICENSE.rexglue-sdk (BSD-3, ReXGlue SDK), regpu/fonts/*-OFL.txt (SIL Open Font License 1.1).
+Not under the MIT License:
+
+- src/boot/nascar_vp6.cpp and src/boot/nascar_vp6.h are a port of the VP6 decoder
+  of FFmpeg 4.4 (libavcodec/vp56.c, vp6.c), Copyright (C) 2006 Aurelien Jacobs
+  and the FFmpeg developers: GNU Lesser General Public License, version 2.1 or
+  later (docs/licenses/LGPL-2.1.txt).
+
+Third-party parts keep their own licences: third_party/ReGPU/LICENSE (MIT) and
+docs/licenses, regpu/LICENSE.Glue2GPU (MIT), f1-panel/LICENSE.rexglue-sdk (BSD-3,
+ReXGlue SDK), regpu/fonts/*-OFL.txt (SIL Open Font License 1.1).

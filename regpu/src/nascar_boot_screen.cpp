@@ -3,12 +3,12 @@
 // (Barlow Condensed ExtraBold and Cinzel ExtraBold from <nascar09.exe folder>\resources\fonts or \fonts, OFL; copied there by
 // tools\windows\build_regpu.ps1; GDI falls back to a system font when they are missing).
 //
-// [nascarart] owner, 29 Nov: concept 1 (out\concepts\nascar_boot_1_burnout.png): the intro movie's burnout frames
+// [nascarart] the intro movie's burnout frames
 // (5 slides, 7 s each, 1 s crossfade) behind, NOBK·ONLINE top left, the music top right, the game's NASCAR 09 logo and
 // the work's title bottom left, a slanted yellow progress bar with a checkered tip, the count and percent under it.
-// Pictures from nascar09.exe's first-start extraction (src/online/nascar_assets.cpp: NASCAR_BOOT_DIR =
-// <cache>\nascar_boot, the player's own files, never shipped); the theme from nascar09.exe too (export
-// NascarBootMusic, src/online/nascar_music.cpp): kept playing while this screen is up, ended by NascarBootScreenEnd.
+// Pictures from nascar09.exe's first-start extraction (src/boot/nascar_assets.cpp: NASCAR_BOOT_DIR =
+// <cache>\nascar_boot, the player's own files, never shipped); the theme
+// (export NascarBootMusic, when the exe has it) is kept playing while this screen is up, ended by NascarBootScreenEnd.
 // Drawn at the output's size (Host::bootScreenSized). No pictures: the plain screen below (NascarBootScreen).
 #include <algorithm>
 #include <atomic>

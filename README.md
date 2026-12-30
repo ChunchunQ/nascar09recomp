@@ -48,15 +48,25 @@ Requirements: Windows 10 or 11 (64-bit), a DirectX 12 graphics card, a controlle
 Post your `run.log` and `crash.txt` (next to `nascar09.exe`) in the NASCAR 09 section of the
 [NOBK.Online forums](https://nobkonline.com/forums/). That is how most crashes have been fixed so far.
 
-## Source code
+## Build it yourself
 
-This repository holds the game-specific code of the port (hooks, fixes, frame rate, graphics settings, DualSense,
-crash handler), the ReGPU renderer as we use it, and the **F1 panel** (the in-game NOBK menu: tabs, settings rows with
-pictures, controller page, Pit Box theme). The zip under
-Releases is the full build, online play included. See [BUILDING.md](BUILDING.md).
+The zip under Releases is the full port: online play through NOBK.Online, the first-start window, the settings panel
+(F1) and in-game updates. **This repository is the port without those parts**, so what you build from it runs offline:
+the whole game from your own disc, with the renderer, the frame rate, the graphics settings and the fixes of the
+release. See [BUILDING.md](BUILDING.md).
+
+| Path | What |
+|---|---|
+| `src/` | the app, hooks and fixes (`nascar_hooks.h`), graphics switches (`nascar_gfx.h`), DualSense effects, crash reports; `src/offline/` paths and settings; `src/boot/` the boot screen's pictures, cut out of your own game files |
+| `config/`, `nascar09_manifest.toml` | ReXGlue codegen configuration |
+| `regpu/` | the renderer plugin for this game: boot screen, button pictures, shader list, overlay, DLSS 5 bridge |
+| `third_party/ReGPU/` | ReGPU (Direct3D 12) with the changes the port needs |
+| `f1-panel/` | the source of the release's settings panel, to read (not part of this build) |
+| `tools/` | build scripts and helpers for disc images |
 
 ## Legal
 
 Not affiliated with or endorsed by Electronic Arts or NASCAR. NASCAR 09 and all related marks belong to their owners.
-This project contains no game code or assets; the code here is MIT licensed (see [LICENSE](LICENSE)), third-party
-parts keep their own licences.
+This project contains no game code or assets. The code here is MIT licensed (see [LICENSE](LICENSE)), except
+`src/boot/nascar_vp6.*`, a port of FFmpeg's VP6 decoder, which is under the LGPL 2.1 or later. Third-party parts keep
+their own licences ([docs/licenses](docs/licenses)).

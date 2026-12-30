@@ -18,7 +18,10 @@
 
 #include <rex/cvar.h>
 #include <rex/logging.h>
+#if __has_include(<rex/input/sdl/dualsense.h>)
 #include <rex/input/sdl/dualsense.h>
+#define NASCAR_HAVE_DUALSENSE 1
+#endif
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -84,7 +87,9 @@ class CrashHandler {
     if (reported.exchange(true)) return;   // only once, even if several paths fire
     // [dsreset] 8 Dec (NEWS 6 Dec 02:30, SDK.md 20): the pads drop their trigger resistance and rumble before the
     // crash box waits for the player.
+#if defined(NASCAR_HAVE_DUALSENSE)
     rex::input::sdl::DualSenseResetPads();
+#endif
 
     if (auto logger = rex::GetLogger()) logger->flush();
 
@@ -126,7 +131,13 @@ class CrashHandler {
   }
 
   static void OnAbort(int) {
+#if defined(_WIN32)
+    CONTEXT here = {};   // [wildcall] 23 Dec: a fatal error had no call stack in crash.txt
+    RtlCaptureContext(&here);
+    Report("Fatal error (the game stopped itself).", StackText(&here));
+#else
     Report("Fatal error (the game stopped itself).");
+#endif
     std::_Exit(3);
   }
 

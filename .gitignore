@@ -1,17 +1,22 @@
-# Never commit game content or private data.
-*.xex
-*.xexp
-*.iso
-*.log
-*.dmp
-*.db
-*.bak
-*.bak_*
-launcher.json
-nobk-account.bin
+# Never in git: the game's files and anything made from them, builds, the SDK checkout and install, logs
+assets/
 Game/
 generated/
-sdk/
 out/
+sdk/
+userdata/
+third_party/rexglue-sdk/
+third_party/dxc/
+third_party/dlss/
+third_party/FidelityFX/
+*.xex
+*.iso
+*.log
+*.pdb
+nascar09.toml
+third_party/streamline/
+*.dmp
+*.bak*
 dist/
 __pycache__/
+steam/

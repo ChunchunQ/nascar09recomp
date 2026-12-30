@@ -1,6 +1,6 @@
 #pragma once
 // [nascargfx] 29 Nov: the game's own graphics switches, live, from F1 > SETTINGS > GAME GRAPHICS
-// (src/online/nobk_setup.cpp, GfxOptions). Included once, from nascar_hooks.h. Hooks: config/nascar_hooks.toml
+// (src/offline/offline_setup.cpp, GfxOptions). Included once, from nascar_hooks.h. Hooks: config/nascar_hooks.toml
 // ([nascargfx] entries). Every default is the game's own value: nothing changes until the player changes a row.
 //
 // Where NASCAR 09 keeps them (static RE, 29 Nov; docs/NASCAR09_NOTES.md "29 Nov: game graphics settings"):

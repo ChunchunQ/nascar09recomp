@@ -172,7 +172,7 @@ void Save(const std::vector<regpu::ScannedShader>& shaders)
     fs::rename(tmp, SavedPath(), ec);
 }
 
-// The game: NASCAR_GAME_DIR (src/online/nobk_setup.cpp FinalizePaths sets it to game_data_root: a folder or, since
+// The game: NASCAR_GAME_DIR (src/offline/offline_setup.cpp FinalizePaths sets it to game_data_root: a folder or, since
 // 29 Nov, a disc image). Empty when it is neither.
 // Without the variable: nascar09.exe's cvar nascar_game_path (NascarGamePathSetting, regpu_graphics_system.cpp).
 fs::path GamePath()
