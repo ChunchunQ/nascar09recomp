@@ -52,9 +52,8 @@ Post your `run.log` and `crash.txt` (next to `nascar09.exe`) in the NASCAR 09 se
 
 This repository holds the game-specific code of the port (hooks, fixes, frame rate, graphics settings, DualSense,
 crash handler), the ReGPU renderer as we use it, and the **F1 panel** (the in-game NOBK menu: tabs, settings rows with
-pictures, controller page, Pit Box theme). The online parts (NOBK.Online sign-in, lobby and peer-link
-hooks, the friends / party network channel, updates, the servers) are not published here; the zip under
-Releases is the full build with them. See [BUILDING.md](BUILDING.md).
+pictures, controller page, Pit Box theme). The zip under
+Releases is the full build, online play included. See [BUILDING.md](BUILDING.md).
 
 ## Legal
 
