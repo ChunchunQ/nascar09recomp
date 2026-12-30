@@ -4,7 +4,7 @@
 
 ### NASCAR 09 (Xbox 360) on PC, running natively, with its online races back.
 
-**[⬇ Download](https://nobkonline.com/nascar09/)** · **[Report a problem](https://nobkonline.com/forums/)**
+**[⬇ Download](https://nobkonline.com/nascar09/)** · **[GitHub Releases](https://github.com/ChunchunQ/nascar09recomp/releases/latest)** · **[Report a problem](https://nobkonline.com/forums/)**
 
 NASCAR 09 never came out on PC. This port translates the Xbox 360 game code to native PC code with the
 [ReXGlue SDK](https://github.com/rexglue/rexglue-sdk) and draws it with a D3D12 renderer based on
@@ -18,7 +18,7 @@ NASCAR 09 never came out on PC. This port translates the Xbox 360 game code to n
 
 | | |
 |---|---|
-| **Native PC port**: no emulator setup, point it at your own disc image or game folder | **Online again** on the free [NOBK.Online](https://nobkonline.com) servers: custom races, room search, friends, invites, parties, leaderboards |
+| **Native PC port**: no emulator setup, point it at your own disc image or game folder | **Online again** on the free [NOBK.Online](https://nobkonline.com) servers: custom races, room search, friends, invites, parties, leaderboards, direct connections (P2P) for less lag |
 | **Any resolution**, frame rate up to **240 fps** (race speed stays the same), MSAA, anisotropic filtering | **Stats on the web**: lap times, results, monthly standings and driver pages at [nobkonline.com/nascar09](https://nobkonline.com/nascar09/) |
 | **DLSS / FSR** upscaling and frame generation | **In-game panel (F1)**: settings, friends, party and server status without leaving the game |
 | The game's own **graphics settings** (shadows, car detail, particles, ...), all changeable live | **Controller or keyboard**, Xbox or PlayStation button prompts, **DualSense** adaptive triggers, light bar and rumble |
@@ -36,7 +36,8 @@ A disc image (`.iso`) works too.
 
 ## Getting started
 
-1. Download the latest version from [nobkonline.com/nascar09](https://nobkonline.com/nascar09/) and unzip it.
+1. Download the latest version from [nobkonline.com/nascar09](https://nobkonline.com/nascar09/) or from
+   [Releases](https://github.com/ChunchunQ/nascar09recomp/releases/latest) (the same zip) and unzip it.
 2. Start `nascar09.exe` and pick your game files (disc image or folder) in the first window.
 3. Sign in with a free [NOBK.Online](https://nobkonline.com/register/) account to play online, or play offline.
 
@@ -52,7 +53,8 @@ Post your `run.log` and `crash.txt` (next to `nascar09.exe`) in the NASCAR 09 se
 This repository holds the game-specific code of the port (hooks, fixes, frame rate, graphics settings, DualSense,
 crash handler), the ReGPU renderer as we use it, and the **F1 panel** (the in-game NOBK menu: tabs, settings rows with
 pictures, controller page, Pit Box theme). The online parts (NOBK.Online sign-in, lobby and peer-link
-hooks, the friends / party network channel, updates, the servers) are not published. See [BUILDING.md](BUILDING.md).
+hooks, the friends / party network channel, updates, the servers) are not published here; the zip under
+Releases is the full build with them. See [BUILDING.md](BUILDING.md).
 
 ## Legal
 
