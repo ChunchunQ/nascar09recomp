@@ -26,6 +26,7 @@ enum Format : uint32_t
     k_DXT4_5 = 20,
     k_16 = 24, // one channel; native R16 upload, rounded 8-bit fallback
     k_16_16_16_16_FLOAT = 32, // half floats; uploaded as they are (lookup tables, HDR data)
+    k_32_32_32_32_FLOAT = 38, // [euro2008] full floats, uploaded as they are (EA skinning: bone matrices read by vertex shaders)
     k_DXN = 49,   // two interpolated channels (BC5): normal maps
     k_DXT5A = 59, // one interpolated channel (BC4-like), 8-byte blocks
 };
@@ -53,6 +54,7 @@ bool Info(uint32_t format, FormatInfo& out)
     case k_DXT5A: out = { 4, 3 }; return true;
     case k_DXN: out = { 4, 4 }; return true;
     case k_16_16_16_16_FLOAT: out = { 1, 3 }; return true;
+    case k_32_32_32_32_FLOAT: out = { 1, 4 }; return true; // [euro2008] 16 bytes per texel
     default: return false;
     }
 }
@@ -219,6 +221,14 @@ void DecodeTexel(uint32_t format, const uint8_t* t, uint8_t* out)
 {
     switch (format)
     {
+    case k_32_32_32_32_FLOAT: // [euro2008] the 8-bit fallback (the native path keeps the floats): clamped to 0-1
+        for (int c = 0; c < 4; c++)
+        {
+            float f;
+            memcpy(&f, t + c * 4, 4);
+            out[c] = !(f > 0.0f) ? 0 : uint8_t(std::min(f, 1.0f) * 255.0f + 0.5f);
+        }
+        break;
     case k_16_16_16_16_FLOAT: // the 8-bit fallback (the native path keeps the floats): clamped to 0-1
         for (int c = 0; c < 4; c++)
         {
@@ -377,6 +387,7 @@ const char* TextureFormatName(uint32_t format)
     case k_DXT5A: return "DXT5A";
     case k_DXN: return "DXN";
     case k_16_16_16_16_FLOAT: return "16161616F";
+    case k_32_32_32_32_FLOAT: return "32323232F"; // [euro2008]
     default:
     {
         static thread_local char name[8];
@@ -586,6 +597,7 @@ uint32_t TextureBCKind(uint32_t format)
     case k_DXT5A: return 4;
     case k_DXN: return 5;
     case k_16_16_16_16_FLOAT: return 6; // not compressed: 1x1 "blocks" of 8 bytes
+    case k_32_32_32_32_FLOAT: return 8; // [euro2008] not compressed: 1x1 "blocks" of 16 bytes (RGBA32F)
     case k_16: return 7; // not compressed: 1x1 "blocks" of 2 bytes
     default: return 0;
     }

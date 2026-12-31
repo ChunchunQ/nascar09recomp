@@ -31,6 +31,7 @@
 // The settings the hooks (src/nascar_hooks.h) and the ReGPU glue (regpu/src) read. Change them in nascar09.toml.
 // The game's own graphics switches (nascar_gfx_*) are in src/nascar_gfx.h.
 REXCVAR_DEFINE_STRING(nascar_game_path, "", "NASCAR 09", "The game files: a folder with default.xex (empty: <exe folder>\\Game)");
+REXCVAR_DEFINE_STRING(nascar_wide, "full", "NASCAR 09", "Screens wider than 16:9: full (the whole screen, a wider view) or 16:9 (between black bars)");
 REXCVAR_DEFINE_STRING(nascar_render, "auto", "NASCAR 09", "Render resolution: auto (from the screen), 720p, 1080p, 1440p or 4k");
 REXCVAR_DEFINE_INT32(nascar_fps, 30, "NASCAR 09", "Frame rate: 30 (as the console), 60, 120, 144, 165, 180 or 240. Race speed stays the same");
 REXCVAR_DEFINE_INT32(nascar_msaa, 1, "NASCAR 09", "Anti-aliasing (MSAA) samples per pixel: 1 (off), 2, 4 or 8");

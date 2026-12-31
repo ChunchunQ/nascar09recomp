@@ -1,4 +1,5 @@
 #pragma once
+#include <chrono>
 #include <cstdint>
 #include <vector>
 
@@ -13,6 +14,8 @@ bool PresenterHostPresents();
 void RenderSize(uint32_t& width, uint32_t& height);
 // The primary display's refresh rate (the frame cap with vsync on).
 uint32_t DisplayRefreshHz();
+// ... and of the display the window is on now.
+uint32_t PresenterWindowHz();
 // Called from VdSwap: the guest finished a frame.
 void PresenterSubmitFrame(uint64_t frame);
 // Shows a CPU-side RGBA8 image (scaled 1:1 into the 1280x720 back buffer).
@@ -27,6 +30,8 @@ struct ID3D12Resource;
 
 // Shared D3D12 device and queue (created on first use, also when headless).
 ID3D12Device* RenderDevice();
+// PCI vendor of the card the device is on (0x8086 Intel), 0 when unknown.
+uint32_t PresenterAdapterVendor();
 ID3D12CommandQueue* RenderQueue();
 // Records copying src (COPY_SOURCE, RGBA8 at RenderSize()) into the current back
 // buffer; returns false when there is no window. Call PresenterPresent()
@@ -34,6 +39,9 @@ ID3D12CommandQueue* RenderQueue();
 // overlay (COPY_SOURCE RGBA8, overlayW x overlayH) is copied over the top-left corner when given.
 bool PresenterRecordCopy(ID3D12GraphicsCommandList* list, ID3D12Resource* src, ID3D12Resource* overlay = nullptr, uint32_t overlayW = 0, uint32_t overlayH = 0);
 void PresenterPresent();
+// [midframes] When the next PresenterPresent's picture goes to the screen (else at once), and waiting for all such.
+void PresenterDue(std::chrono::steady_clock::time_point due);
+void PresenterDrain();
 // The swap chain to a new output size (host GPU idle; renderer.cpp ApplyOutputSize).
 void PresenterResize(uint32_t width, uint32_t height);
 // [mk9] Frame generation (gpu/fg.h): the swap chain made by FidelityFX (on) or DXGI (off), changed with the host GPU

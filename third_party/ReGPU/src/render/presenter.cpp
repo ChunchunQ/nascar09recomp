@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdlib>
+#include <chrono>
 #include <condition_variable>
 #include <mutex>
 #include <thread>
@@ -19,6 +20,7 @@
 #include "gpu/fg.h"
 #include "live_switch.h"
 #include "log.h"
+#include "precise_sleep.h"
 #include "render/presenter.h"
 #include "settings.h"
 
@@ -60,6 +62,28 @@ struct Presenter
     ComPtr<ID3D12Resource> upload[kBuffers];
     uint64_t presentedFrame = 0;
     std::atomic<bool> ready{ false };
+
+    // [midframes] Pictures that go to the screen later (PresenterDue): each waits in a texture of its own (a back
+    // buffer whose turn has not come may not be written: the device is removed, 887A002B), and a thread copies it
+    // into the back buffer at its time.
+    static constexpr UINT kWaiting = 10;
+    struct Waiting
+    {
+        ComPtr<ID3D12Resource> image; // as a back buffer: in the PRESENT (common) state between uses
+        ComPtr<ID3D12CommandAllocator> allocator;
+        UINT64 fence = 0;
+        std::chrono::steady_clock::time_point due{};
+        bool used = false; // from its picture's copy until it is on the screen
+    } waiting[kWaiting];
+    std::mutex laterMutex;
+    std::condition_variable laterCv, laterDone;
+    UINT row[kWaiting]{}, laterCount = 0; // the waiting ones in order; the first until it is on the screen
+    UINT recordedSlot = 0;
+    ComPtr<ID3D12GraphicsCommandList> laterList;
+    ComPtr<ID3D12Fence> laterFence;
+    UINT64 laterValue = 0;
+    bool laterThread = false, recordedLater = false;
+    std::chrono::steady_clock::time_point due{}; // of the next PresenterPresent (0: at once)
 };
 
 Presenter g_p;
@@ -128,7 +152,8 @@ ComPtr<IDXGIAdapter1> PickAdapter()
         char name[128] = {};
         WideCharToMultiByte(CP_UTF8, 0, desc.Description, -1, name, sizeof(name) - 1, nullptr, nullptr);
         const bool software = desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE;
-        const bool usable = !software && SUCCEEDED(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_12_0, __uuidof(ID3D12Device), nullptr));
+        // (a software adapter, WARP, only when REGPU_ADAPTER names it: tests)
+        const bool usable = (!software || int(i) == pick) && SUCCEEDED(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_12_0, __uuidof(ID3D12Device), nullptr));
         Log("presenter: adapter %u: %s (vendor %04X, %llu MB dedicated)%s", i, name, desc.VendorId,
             (unsigned long long)(desc.DedicatedVideoMemory >> 20), software ? ", software" : usable ? "" : ", no feature level 12.0");
         if (usable && !chosen && (pick < 0 || int(i) == pick))
@@ -561,10 +586,16 @@ bool PresenterHasFocus()
 }
 
 // The swap chain to a new output size (the renderer's ApplyOutputSize, the host GPU idle).
+namespace
+{
+void DrainAndWait();
+}
+
 void PresenterResize(uint32_t width, uint32_t height)
 {
     if (!g_p.swapChain)
         return;
+    DrainAndWait();
     if (g_p.fg) // [mk9] frame generation's swap chain and context are made again at the new size
     {
         const int mode = g_p.fg;
@@ -648,6 +679,18 @@ ID3D12Device* RenderDevice()
     return g_device.Get();
 }
 
+uint32_t PresenterAdapterVendor()
+{
+    EnsureDevice();
+    ComPtr<IDXGIFactory4> factory;
+    ComPtr<IDXGIAdapter1> adapter;
+    DXGI_ADAPTER_DESC1 desc{};
+    if (g_device && SUCCEEDED(CreateDXGIFactory2(0, IID_PPV_ARGS(&factory))) &&
+        SUCCEEDED(factory->EnumAdapterByLuid(g_device->GetAdapterLuid(), IID_PPV_ARGS(&adapter))) && SUCCEEDED(adapter->GetDesc1(&desc)))
+        return desc.VendorId;
+    return 0;
+}
+
 ID3D12CommandQueue* RenderQueue()
 {
     EnsureDevice();
@@ -658,6 +701,7 @@ void PresenterSetFrameGeneration(int mode)
 {
     if (mode < 0 || mode > 2 || !g_p.ready || mode == g_p.fg || (mode && g_p.fgFailed[mode]))
         return;
+    DrainAndWait();
     DXGI_SWAP_CHAIN_DESC1 sd{};
     g_p.swapChain->GetDesc1(&sd);
     ReleaseSwapChain();
@@ -692,12 +736,50 @@ void PresenterUseRenderer()
     g_rendererActive = true;
 }
 
+namespace
+{
+// The texture the next waiting picture is drawn into (waits for a free one).
+ID3D12Resource* WaitingImage()
+{
+    UINT slot;
+    {
+        std::unique_lock lock(g_p.laterMutex);
+        g_p.laterDone.wait(lock, [] { return g_p.laterCount < Presenter::kWaiting; });
+        for (slot = 0; slot + 1 < Presenter::kWaiting && g_p.waiting[slot].used;) // (the lowest free one: few are ever made)
+            slot++;
+        g_p.recordedSlot = slot;
+    }
+    Presenter::Waiting& w = g_p.waiting[slot];
+    D3D12_RESOURCE_DESC desc = g_p.backBuffers[0]->GetDesc();
+    if (w.image)
+    {
+        const D3D12_RESOURCE_DESC have = w.image->GetDesc();
+        if (have.Width == desc.Width && have.Height == desc.Height)
+            return w.image.Get();
+        if (g_p.laterFence->GetCompletedValue() < w.fence) // (the old one may still be read)
+            g_p.laterFence->SetEventOnCompletion(w.fence, nullptr);
+        w.image.Reset();
+    }
+    D3D12_HEAP_PROPERTIES heap{ D3D12_HEAP_TYPE_DEFAULT };
+    desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+    if (FAILED(g_p.device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_PRESENT, nullptr, IID_PPV_ARGS(&w.image))))
+        return nullptr;
+    return w.image.Get();
+}
+}
+
 bool PresenterRecordCopy(ID3D12GraphicsCommandList* list, ID3D12Resource* src, ID3D12Resource* overlay, uint32_t overlayW, uint32_t overlayH)
 {
     if (!g_p.ready)
         return false;
-    const UINT i = g_p.swapChain->GetCurrentBackBufferIndex();
-    ID3D12Resource* backBuffer = g_p.backBuffers[i].Get();
+    const bool later = g_p.due != std::chrono::steady_clock::time_point{} && !g_p.fg;
+    if (!later)
+        PresenterDrain();
+    g_p.recordedLater = later;
+    const UINT i = later ? 0 : g_p.swapChain->GetCurrentBackBufferIndex();
+    ID3D12Resource* const backBuffer = later ? WaitingImage() : g_p.backBuffers[i].Get();
+    if (!backBuffer)
+        return false;
     D3D12_RESOURCE_BARRIER b{};
     b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
     b.Transition.pResource = backBuffer;
@@ -708,7 +790,7 @@ bool PresenterRecordCopy(ID3D12GraphicsCommandList* list, ID3D12Resource* src, I
     // buffer and goes in the middle, on black.
     const D3D12_RESOURCE_DESC sd = src->GetDesc(), bd = backBuffer->GetDesc();
     const UINT offsetX = UINT((bd.Width - std::min(sd.Width, bd.Width)) / 2), offsetY = (bd.Height - std::min(sd.Height, bd.Height)) / 2;
-    if (offsetX || offsetY)
+    if ((offsetX || offsetY) && !later) // (a waiting image: black from its making, and nothing else is ever drawn at its edges)
     {
         b.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
         list->ResourceBarrier(1, &b);
@@ -748,7 +830,9 @@ bool PresenterRecordCopy(ID3D12GraphicsCommandList* list, ID3D12Resource* src, I
     return true;
 }
 
-void PresenterPresent()
+namespace
+{
+void PresentNow()
 {
     // Vsync: wait for the display's refresh; off: present at once (tearing allowed).
     if (g_p.ready)
@@ -760,13 +844,142 @@ void PresenterPresent()
             FgBeforePresent(); // [mk9] a frame without frame generation's preparation goes out alone
         if (g_p.fg == 2)
             DlssgBeforePresent(); // [mk9] DLSS-G on for prepared frames; Reflex present markers
-        if (GetSettings().vsync)
+        static LiveSwitch any("REGPU_RATE_OVER_DISPLAY"); // [midframes] tests: rates above the display's, not waited for
+        if (GetSettings().vsync && !any)
             g_p.swapChain->Present(1, 0);
         else
             g_p.swapChain->Present(0, DXGI_PRESENT_ALLOW_TEARING);
         if (g_p.fg == 2)
             DlssgAfterPresent();
     }
+}
+
+// A waiting picture's time has come: into the back buffer and out.
+void ShowWaiting(Presenter::Waiting& w)
+{
+    if (!g_p.laterFence)
+    {
+        Check(g_p.device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&g_p.laterFence)), "CreateFence(later)");
+    }
+    if (!w.allocator)
+        Check(g_p.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&w.allocator)), "CreateCommandAllocator(later)");
+    if (g_p.laterFence->GetCompletedValue() < w.fence)
+        g_p.laterFence->SetEventOnCompletion(w.fence, nullptr);
+    w.allocator->Reset();
+    if (!g_p.laterList)
+        Check(g_p.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, w.allocator.Get(), nullptr, IID_PPV_ARGS(&g_p.laterList)), "CreateCommandList(later)");
+    else
+        g_p.laterList->Reset(w.allocator.Get(), nullptr);
+    ID3D12Resource* const back = g_p.backBuffers[g_p.swapChain->GetCurrentBackBufferIndex()].Get();
+    D3D12_RESOURCE_BARRIER b[2]{};
+    for (D3D12_RESOURCE_BARRIER& x : b)
+    {
+        x.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        x.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        x.Transition.StateBefore = D3D12_RESOURCE_STATE_PRESENT;
+    }
+    b[0].Transition.pResource = w.image.Get();
+    b[0].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    b[1].Transition.pResource = back;
+    b[1].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+    g_p.laterList->ResourceBarrier(2, b);
+    g_p.laterList->CopyResource(back, w.image.Get());
+    for (D3D12_RESOURCE_BARRIER& x : b)
+        std::swap(x.Transition.StateBefore, x.Transition.StateAfter);
+    g_p.laterList->ResourceBarrier(2, b);
+    g_p.laterList->Close();
+    ID3D12CommandList* lists[] = { g_p.laterList.Get() };
+    g_p.queue->ExecuteCommandLists(1, lists);
+    w.fence = ++g_p.laterValue;
+    g_p.queue->Signal(g_p.laterFence.Get(), w.fence);
+    PresentNow();
+}
+
+void LaterLoop()
+{
+    SetThreadDescription(GetCurrentThread(), L"present at its time");
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    std::unique_lock lock(g_p.laterMutex);
+    for (;;)
+    {
+        g_p.laterCv.wait(lock, [] { return g_p.laterCount > 0; });
+        Presenter::Waiting& w = g_p.waiting[g_p.row[0]];
+        // (Behind its time with another waiting: left out. A display a little slower than the pictures would otherwise
+        // fill the row, a picture's delay each.)
+        const bool skip = g_p.laterCount > 1 && std::chrono::steady_clock::now() > w.due + std::chrono::milliseconds(12);
+        lock.unlock();
+        if (!skip)
+        {
+            PreciseSleepUntil(w.due, 300);
+            ShowWaiting(w);
+        }
+        lock.lock();
+        w.used = false;
+        g_p.laterCount--;
+        std::copy(g_p.row + 1, g_p.row + 1 + g_p.laterCount, g_p.row);
+        g_p.laterDone.notify_all();
+    }
+}
+}
+
+// [midframes] The next PresenterPresent's picture is shown at `due`, by a thread of its own: the caller goes on.
+// Not with frame generation, whose swap chain keeps its own time: the caller waits then.
+void PresenterDue(std::chrono::steady_clock::time_point due) { g_p.due = due; }
+
+void PresenterDrain()
+{
+    std::unique_lock lock(g_p.laterMutex);
+    g_p.laterDone.wait(lock, [] { return g_p.laterCount == 0; });
+}
+
+namespace
+{
+// ... and for the host GPU to be done with them: before the back buffers go (the renderer's own wait does not see these copies).
+void DrainAndWait()
+{
+    PresenterDrain();
+    std::lock_guard lock(g_p.laterMutex);
+    if (g_p.laterFence && g_p.laterFence->GetCompletedValue() < g_p.laterValue)
+        g_p.laterFence->SetEventOnCompletion(g_p.laterValue, nullptr);
+}
+}
+
+void PresenterPresent()
+{
+    const auto due = std::exchange(g_p.due, {});
+    if (!g_p.ready || !std::exchange(g_p.recordedLater, false))
+    {
+        PresenterDrain();
+        if (due != std::chrono::steady_clock::time_point{})
+            PreciseSleepUntil(due, 300);
+        PresentNow();
+        return;
+    }
+    std::lock_guard lock(g_p.laterMutex);
+    if (!g_p.laterThread)
+    {
+        g_p.laterThread = true;
+        std::thread(LaterLoop).detach();
+    }
+    Presenter::Waiting& w = g_p.waiting[g_p.recordedSlot];
+    w.due = due;
+    w.used = true;
+    g_p.row[g_p.laterCount++] = g_p.recordedSlot;
+    g_p.laterCv.notify_one();
+}
+
+uint32_t PresenterWindowHz()
+{
+    if (g_p.window)
+    {
+        MONITORINFOEXW mi{};
+        mi.cbSize = sizeof(mi);
+        DEVMODEW mode{};
+        mode.dmSize = sizeof(mode);
+        if (GetMonitorInfoW(MonitorFromWindow(g_p.window, MONITOR_DEFAULTTONEAREST), &mi) && EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &mode) && mode.dmDisplayFrequency > 1)
+            return mode.dmDisplayFrequency;
+    }
+    return DisplayRefreshHz();
 }
 
 uint32_t DisplayRefreshHz()

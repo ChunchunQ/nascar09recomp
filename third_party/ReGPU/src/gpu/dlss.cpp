@@ -20,6 +20,7 @@ struct Dlss
     NVSDK_NGX_Parameter* params = nullptr;
     NVSDK_NGX_Handle* feature = nullptr;
     DlssSetup setup{};
+    unsigned preset = 0; // [dlaapreset]
 } g_dlss;
 
 // Made up for this port (NGX wants a GUID-shaped project id).
@@ -86,7 +87,16 @@ bool DlssEvaluate(ID3D12GraphicsCommandList* list, const DlssSetup& setup, const
     if (!g_dlss.available)
         return false;
     // (Re)create the feature when its sizes, quality or HDR mode change.
-    if (!g_dlss.feature || !(setup == g_dlss.setup))
+    // [dlaapreset] NVIDIA's render preset (model): REGPU_DLSS_PRESET=<letter> for every mode, REGPU_DLAA_PRESET=<letter> for DLAA
+    // alone (a port's choice); read every frame, not set: the DLL's own choice per mode. FIFA 08, 23 Dec 2026: the default K (and J)
+    // draws dark vertical lines over jittered grass in DLAA for some frames after a camera change; M, L and F do not.
+    const char* presetEnv = getenv("REGPU_DLSS_PRESET");
+    if ((!presetEnv || !*presetEnv) && setup.quality == 0)
+        presetEnv = getenv("REGPU_DLAA_PRESET");
+    const unsigned preset = presetEnv && *presetEnv >= 'A' && *presetEnv <= 'O' ? unsigned(*presetEnv - 'A' + 1) : 0;
+    const bool presetChanged = preset != g_dlss.preset;
+    g_dlss.preset = preset;
+    if (!g_dlss.feature || presetChanged || !(setup == g_dlss.setup))
     {
         if (g_dlss.feature)
         {
@@ -103,6 +113,10 @@ bool DlssEvaluate(ID3D12GraphicsCommandList* list, const DlssSetup& setup, const
         create.Feature.InPerfQualityValue = qualities[setup.quality > 4 ? 1 : setup.quality];
         create.InFeatureCreateFlags = NVSDK_NGX_DLSS_Feature_Flags_MVLowRes | NVSDK_NGX_DLSS_Feature_Flags_AutoExposure |
             (setup.depthInverted ? NVSDK_NGX_DLSS_Feature_Flags_DepthInverted : 0) | (setup.hdr ? NVSDK_NGX_DLSS_Feature_Flags_IsHDR : 0);
+        for (const char* hint : { NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_DLAA, NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Quality,
+                 NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Balanced, NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_Performance,
+                 NVSDK_NGX_Parameter_DLSS_Hint_Render_Preset_UltraPerformance })
+            NVSDK_NGX_Parameter_SetUI(g_dlss.params, hint, g_dlss.preset);
         const NVSDK_NGX_Result r = NGX_D3D12_CREATE_DLSS_EXT(list, 1, 1, &g_dlss.feature, g_dlss.params, &create);
         if (NVSDK_NGX_FAILED(r))
         {
@@ -112,8 +126,9 @@ bool DlssEvaluate(ID3D12GraphicsCommandList* list, const DlssSetup& setup, const
             return false;
         }
         g_dlss.setup = setup;
-        Log("dlss: %ux%u -> %ux%u, quality %u%s", setup.renderWidth, setup.renderHeight, setup.outputWidth, setup.outputHeight, setup.quality,
-            setup.hdr ? ", HDR" : "");
+        const char presetName[2] = { char(preset ? 'A' + preset - 1 : 0), 0 };
+        Log("dlss: %ux%u -> %ux%u, quality %u%s, preset %s", setup.renderWidth, setup.renderHeight, setup.outputWidth, setup.outputHeight, setup.quality,
+            setup.hdr ? ", HDR" : "", preset ? presetName : "default");
     }
     NVSDK_NGX_D3D12_DLSS_Eval_Params eval{};
     eval.Feature.pInColor = frame.color;

@@ -237,7 +237,25 @@ void FitToWindow(uint32_t& w, uint32_t& h)
     if (!g_fit_window || !GetClientRect(g_fit_window, &c) || c.right <= 0 || c.bottom <= 0 || !w || !h)
         return;
     const uint64_t cw = uint64_t(c.right), ch = uint64_t(c.bottom);
-    if (cw * 9 >= ch * 16) // 16:9 or wider
+    // [wide] Wider than 16:9 (21:9, 32:9; GRAPHICS.md 73, 31 Dec 2026): as wide as the window's shape needs. ReGPU then draws a
+    // wider view with the menus and the HUD at 16:9 in the middle, or, with nascar_wide = "16:9", the 16:9 picture between bars
+    // (Config::aspectW). Before, the swap chain stretched the 16:9 picture. A hair off 16:9 (a maximised window) stays.
+    regpu::Config& config = regpu::GetConfig();
+    config.aspectW = config.aspectH = 0;
+    if (cw * 900 > ch * 1624)
+    {
+        const std::string v = rex::cvar::GetFlagByName("nascar_wide");
+        const uint32_t before = w;
+        w = uint32_t(uint64_t(h) * cw / ch + 1) & ~1u;
+        if (v.find("16:9") != std::string::npos)
+            config.aspectW = 16, config.aspectH = 9;
+        else if (cw * 9 > ch * 32)
+            config.aspectW = 32, config.aspectH = 9;
+        REXLOG_INFO("glue2gpu: the window is {}x{} (wider than 16:9): output {}x{} instead of {} wide, {}", c.right, c.bottom, w, h, before,
+                    config.aspectW == 16 ? "16:9 between bars" : "the whole width");
+        return;
+    }
+    if (cw * 9 >= ch * 16) // 16:9
         return;
     const uint32_t tall = uint32_t(uint64_t(w) * ch / cw) & ~1u;
     if (tall > h)
@@ -399,10 +417,24 @@ void ApplyLiveRender()
     };
     static std::string lastRender = "\x01";
     std::string render = unquoted(rex::cvar::GetFlagByName("nascar_render"));
-    if (render == lastRender)
+    // [wide] The window's shape and the "Wide screen" row count too, live. Taken when the window has kept its size for half a
+    // second (not while it is dragged).
+    static LONG cw = 0, ch = 0, usedW = 0, usedH = 0;
+    static ULONGLONG since = 0;
+    if (RECT c{}; g_fit_window && !IsIconic(g_fit_window) && GetClientRect(g_fit_window, &c) && c.right > 0 && c.bottom > 0)
+    {
+        if (c.right != cw || c.bottom != ch)
+            cw = c.right, ch = c.bottom, since = GetTickCount64();
+        if (!usedW || GetTickCount64() - since > 500)
+            usedW = cw, usedH = ch;
+    }
+    const std::string key = render + "|" + std::to_string(usedW) + "x" + std::to_string(usedH) + "|" + unquoted(rex::cvar::GetFlagByName("nascar_wide"));
+    if (key == lastRender)
         return;
-    const bool first = lastRender == "\x01";
-    lastRender = render;
+    // (The window can have changed between the start and the first picture; the same size does nothing. A size given for a test stays.)
+    static const char* given = std::getenv("GLUE2GPU_RES");
+    const bool first = lastRender == "\x01" && given && std::string(given) != "1920x1080";
+    lastRender = key;
     if (first)
         return;
     if (render != "720p" && render != "1080p" && render != "1440p" && render != "4k")
@@ -420,6 +452,86 @@ void ApplyLiveRender()
     regpu::SetOutputSize(w, h);
     REXLOG_INFO("glue2gpu: resolution {} ({}x{}, live)", render, w, h);
 }
+// [wide] NASCAR's menus and race display. ReGPU pulls corners at the picture's left or right edge out to the wide edge (backgrounds, fades). The
+// speed display's bar ends at the right edge too and was stretched beside its texts: with these shaders (the pictures, fills and the map of the
+// menus and of the race display) only corners that are also at the top or bottom (a layer over the whole screen) are pulled.
+constexpr uint64_t kFlatVs[] = { 0x48059a7752df3006ull, 0x6ba6b5900b2e3e02ull, 0x00c6196aae897538ull, 0x0ceda3caefca5080ull,
+    0x780cbb08a65f518full, 0xd8a4ca673a96b6c1ull };
+// The race display keeps panels waiting beside the picture (the lap's split time, the tyres) and slides them in: on a wide screen they stood in
+// view. o[15].w carries the corner's place in the 16:9 picture and these pixel shaders cut what lies beyond it.
+// (Not ef91d5ba109a8d40 / 490bfdb620e41cbc: the race's flares and sparks, which may reach past it.)
+constexpr uint64_t kFlatPs[] = { 0xeed7fdc400831ec8ull, 0x99f5ebd4c7dfaa65ull, 0xaf25d5a2d17e0794ull, 0xfcd942d9ba0793c9ull };
+// The title picture (2722327c834c343b with eed7fdc400831ec8) reaches a few pixels past 16:9, so it was neither pulled nor covered the sides, where
+// the garage showed. It is drawn over the whole width, the picture kept at 16:9 in the middle and its outermost colours carried on, darker, to
+// both sides (the look of our own first start screen). o[15]: x -1 / 1 at the left / right corner, y the part of the width the picture takes.
+constexpr uint64_t kTitleVs = 0x2722327c834c343bull, kTitlePs = 0xeed7fdc400831ec8ull;
+// The films (demo, intro): they were pulled to the whole width, everything in them too wide. 16:9 in the middle, black beside it.
+constexpr uint64_t kFilmVs = 0xd0a9b9996ba70a13ull, kFilmPs = 0xc1836da7b8b63f19ull;
+uint32_t TitleSides(std::string& hlsl, bool pixel, bool film)
+{
+    const std::string at = pixel ? "    float4 oC0 = 0" : "    if (flat && vwide.w > 0.5";
+    const size_t p = hlsl.rfind(at), end = pixel ? hlsl.rfind("    float4 oC[1] = { oC0 };") : 0;
+    if (p == std::string::npos || end == std::string::npos)
+    {
+        REXLOG_WARN("[wide] the title picture's {} shader has another shape", pixel ? "pixel" : "vertex");
+        return 0;
+    }
+    if (pixel)
+    {
+        hlsl.insert(end, "    oC0.rgb *= titleShade;\n");
+        hlsl.insert(p, "    float titleShade = 1.0;\n"
+                       "    { const float s = input.o[15].x, sx = ddx(s), t = s / max(input.o[15].y, 0.01); const float2 ux = ddx(r0.xy);\n"
+                       "      if (input.o[15].z > 0.5 && abs(sx) > 1e-9) {\n"
+                       "        const float c = clamp(t, -0.998, 0.998); r0.xy += (c - s) * ux / sx;\n"
+                       + std::string(film ? "        titleShade = abs(t) > 1.0 ? 0.0 : 1.0; } }\n" : "        titleShade = 1.0 - 0.8 * saturate((abs(s) - input.o[15].y) / max(1.0 - input.o[15].y, 0.05)); } }\n"));
+    }
+    else
+        hlsl.insert(p, "    const float titleX = flat ? ndc.x : ndc.x / max(vwide.x, 0.01);   // (drawn with a camera of its own: already narrowed)\n"
+                       "    if (vwide.w > 0.5 && vwide.z < 1.0 && (vte.x & 0x30Fu) != 0x300u) r.o[15].w = titleX;   // (cut at the 16:9 picture's sides, kFlatPs)\n"
+                       "    if (vwide.z < 1.0 && (vte.x & 0x30Fu) != 0x300u && abs(titleX) > 0.98 && abs(ndc.y) > 0.98) {\n"
+                       "        r.o[15] = float4(sign(ndc.x), vwide.z * abs(titleX), 1, 0); ndc.x = sign(ndc.x) * 1.00001; }\n    else\n");
+    return 1;
+}
+uint32_t WideRewriteShader(uint64_t hash, std::string& hlsl, bool pixel)
+{
+    uint32_t tag = 0;
+    if (hash == (pixel ? kTitlePs : kTitleVs))
+        tag = TitleSides(hlsl, pixel, false);
+    if (hash == (pixel ? kFilmPs : kFilmVs))
+        return TitleSides(hlsl, pixel, true);
+    if (pixel && std::find(std::begin(kFlatPs), std::end(kFlatPs), hash) != std::end(kFlatPs))
+    {
+        const size_t at = hlsl.rfind("    float4 oC0 = 0");
+        if (at == std::string::npos)
+            REXLOG_WARN("[wide] pixel shader {:016X} has another shape", hash);
+        else
+            hlsl.insert(at, "    if (abs(input.o[15].w) > 1.0) discard;\n"), tag = 1;
+    }
+    if (pixel || std::find(std::begin(kFlatVs), std::end(kFlatVs), hash) == std::end(kFlatVs))
+        return tag;
+    // (menus drawn with a camera of their own, not flat, are narrowed already: their place in the 16:9 picture is ndc.x / vwide.x)
+    static const std::string kLine = "    if (flat && vwide.w > 0.5", kEdge = "abs(ndc.x) < 0.999)) ndc.x *= vwide.z;";
+    const size_t line = hlsl.rfind(kLine), at = hlsl.rfind(kEdge);
+    if (line == std::string::npos || at == std::string::npos || at < line)
+    {
+        REXLOG_WARN("[wide] shader {:016X} has no edge rule", hash);
+        return 0;
+    }
+    hlsl.replace(at, kEdge.size(), "abs(ndc.x) < 0.999 || abs(ndc.y) < 0.98)) { r.o[15].w = ndc.x; ndc.x *= vwide.z; }");
+    hlsl.insert(line, "    if (!flat && vwide.w > 0.5 && vwide.z < 1.0 && (vte.x & 0x30Fu) != 0x300u) r.o[15].w = ndc.x / max(vwide.x, 0.01);\n");
+    return 1;
+}
+// [wide] How much wider than 16:9 the picture is (1 on a 16:9 screen), for the game's camera (nobk_regpu_game_wide below).
+std::atomic<float> g_wide{ 1.0f };
+std::atomic<uint64_t> g_wide_asked{ 0 };
+void ApplyWide()
+{
+    uint32_t w = 0, h = 0;
+    regpu::GetConfig().RenderSize(w, h);
+    g_wide.store(h && w * 900ull > h * 1624ull ? float(w) * 9.0f / (float(h) * 16.0f) : 1.0f, std::memory_order_relaxed);
+    const uint64_t asked = g_wide_asked.load(std::memory_order_relaxed);
+    regpu::SetGameWidescreen(asked && GetTickCount64() - asked < 250);
+}
 // [nascar] ReXGlue's ImGui dialogs (overlay.cpp), after the settings that apply live (upscaling, MSAA, texture
 // filtering, resolution), all read every frame here.
 void PresentOverlayNascar(void* queue, void* back_buffer)
@@ -428,6 +540,7 @@ void PresentOverlayNascar(void* queue, void* back_buffer)
     ApplyMsaaSetting();
     ApplyTextureFiltering();
     ApplyLiveRender();
+    ApplyWide();
     OverlayPresent(queue, back_buffer);
 }
 }  // namespace
@@ -455,6 +568,7 @@ void ReGpuGraphicsSystem::FillHost()
     host.logThreadStacks = LogThreadStacks;
     host.resolveWriteback = ResolveWriteback;
     host.onSwap = [](uint64_t frame) { g_swapCount.store(frame, std::memory_order_relaxed); };
+    host.rewriteShader = WideRewriteShader;   // [wide]
     host.presentOverlay = PresentOverlayNascar; // [nascar] ReXGlue's ImGui dialogs (overlay.cpp), after the upscaling setting
     // Pipelines seen on other PCs: built as soon as their shaders exist (REGPU_NO_SEED_PIPELINES=1: off).
     if (kNascarPipelineSeed[0])
@@ -508,7 +622,7 @@ X_STATUS ReGpuGraphicsSystem::SetupGuestGpu(rex::runtime::FunctionDispatcher* di
     g_fit_window = HWND(config.hostWindow);
     if (RECT c{}; g_fit_window && GetClientRect(g_fit_window, &c))
         REXLOG_INFO("glue2gpu: the game window is {}x{}", c.right, c.bottom);
-    if (!std::getenv("GLUE2GPU_RES"))
+    if (const char* res = std::getenv("GLUE2GPU_RES"); !res || std::string(res) == "1920x1080") // [wide] (1080p is given that way: it fits the window like the others)
         FitToWindow(config.width, config.height);
     if (cacheRoot_.empty())
         if (const std::string root = rex::cvar::GetFlagByName("cache_root"); !root.empty())
@@ -638,3 +752,10 @@ void ReGpuGraphicsSystem::Shutdown()
     regpu::SaveCaches();
 }
 }  // namespace glue2gpu
+
+// [wide] for a hook in the game's camera (port-kit/game/examples/wc2010_wide.cpp): how much wider than 16:9 the picture is
+extern "C" __declspec(dllexport) float nobk_regpu_game_wide()
+{
+    glue2gpu::g_wide_asked.store(GetTickCount64(), std::memory_order_relaxed);
+    return glue2gpu::g_wide.load(std::memory_order_relaxed);
+}

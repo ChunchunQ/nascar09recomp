@@ -18,6 +18,9 @@ struct Config
 {
     uint32_t width = 1280, height = 720; // output resolution
     uint32_t aspectW = 0, aspectH = 0;   // forced aspect ratio (0 = from the resolution)
+    // [wide] Outputs wider than 16:9 only, set by the port at start: the scene is drawn in MSAA columns side by side of this surface pitch (640: two 1280x720 halves). They are parts of the full-width picture and are drawn at its
+    // width; 0 (not told): at 16:9 and stretched by the title's next pass, which is softer and gives the upscalers a wrong size.
+    uint32_t wideTilePitch = 0;
     bool fullscreen = false;             // borderless fullscreen on the primary display
     bool vsync = true;
     uint32_t maxFps = 60;                // frame cap
@@ -94,6 +97,10 @@ struct Writeback
     Mode mode = Mode::None;
     // Deferred only: the part of the image to write (game pixels); the default is all of it.
     uint32_t x0 = 0, y0 = 0, x1 = ~0u, y1 = ~0u;
+    // [wbpoint] The image holds numbers, not a picture (an id per pixel, read back to pick what is under a cursor): each
+    // game pixel is the host texel at its centre. Off: the average of the texels it covers above 1x, which for two ids
+    // side by side is a third one. REGPU_NO_WRITEBACK_POINT_REQUESTS=1 (live): the average, as before.
+    bool point = false;
 };
 
 // A finished picture, as handed to Host::presentImage.
@@ -169,11 +176,28 @@ struct Host
     // shader's constants (as the title set them); `user` is four float4 the rewritten shaders can read
     // as vuser[0..3] (zero unless set here).
     void (*onDraw)(uint64_t vs, uint64_t ps, uint32_t vsTag, uint32_t psTag, const float c[256][4], float user[4][4]) = nullptr;
+    // [midframes] SetPictureRate: a draw's float constants part of the way between two pictures (`t` 0-1, 1: the title's
+    // own), blended one by one into `out`. What the title computed itself from others (a view times a projection) can be
+    // computed again here. True: the title's view jumped in this draw (a cut: after a few such draws the rest of the
+    // picture is taken as it is). The register file's bytes: 512 rows (vertex, then pixel shader) of four big endian floats.
+    bool (*blendConstants)(uint64_t vs, uint64_t ps, const uint8_t* from, const uint8_t* to, float t, uint8_t* out) = nullptr;
     // Optional: a draw with a tagged shader, before it is recorded: true clears the bound colour target
     // over the draw's scissor to `colour` first. For pixels a title leaves unwritten and reads back, which
     // on the console hold whatever another view of the same EDRAM left there (a depth surface, say), and
     // here hold the colour surface's previous contents.
     bool (*clearBeforeDraw)(uint64_t vs, uint64_t ps, uint32_t vsTag, uint32_t psTag, float colour[4]) = nullptr;
+    // Optional: true for the draw after which DLSS 5 neural rendering should run: the title's last post-processing
+    // step over the whole picture (colour grading), before its HUD. Without it (or in a frame without that draw) NR
+    // runs right after the upscaler, on the scene before the title's own grading, which can be too flat for the model
+    // to change faces (FIFA 08: a rectangle list; PES 2009: a fan). Compare hashes only: it is asked for every draw after the
+    // scene while NR is on. REGPU_NO_NR_LATE=1 (live): off.
+    bool (*neuralAfterDraw)(uint64_t vs, uint64_t ps) = nullptr;
+    // [wide] Optional: true for a draw of the HUD in 3D, with a 16:9 camera of its own: it is kept at 16:9 on wider outputs while SetGameWidescreen is on. Asked (from several
+    // threads, not in order: decide by the hashes alone) for draws without a depth test into the full-width 1x picture; effects on the world can be among them (shadow masks).
+    bool (*wideHud)(uint64_t vs, uint64_t ps) = nullptr;
+    // [wide] Optional: true for a 2D draw the port has laid out for the whole width itself (marks over the players, placed with the widened camera): it is not moved into the
+    // 16:9 middle. Asked while SetGameWidescreen is on, from several threads; DrawRegister works in it.
+    bool (*wideFlat)(uint64_t vs, uint64_t ps) = nullptr;
     // Optional: each frame the game finishes (VdSwap), on the renderer's thread.
     void (*onSwap)(uint64_t frame) = nullptr;
     // Optional: the host presents. ReGPU then opens no window and no swap chain, and calls this instead of
@@ -261,8 +285,21 @@ void SetMsaa(uint32_t samples);
 // Changes the frame cap and vsync while the game runs (a host's options screen); Config's maxFps
 // and vsync are the starting values.
 void SetFrameLimit(uint32_t maxFps, bool vsync);
+// [midframes] For a title that moves everything one fixed step a picture and so can't run faster: pictures drawn
+// between its own, with every draw's transforms part of the way from the last picture's, for `fps` a second in all
+// (with vsync at most the display's). 0: off (the default). Live. Needs the draw thread (REGPU_DRAW_THREAD).
+void SetPictureRate(uint32_t fps);
 // Texture filtering while the game runs: -1 the fetch's own anisotropy (the default), 0 none, else
 // that many samples at most (2-16) for every wrapping linear fetch. Applies to the 2D pixel fetches of
 // REGPU_LEAN_FETCH (its sampler table); others keep their samplers.
 void SetAnisotropy(int maxAnisotropy);
+// From Host::onDraw only: the bindless index (gtex[] in the shaders, D32 as R32_FLOAT) of the depth image the
+// title resolved last this frame that is at least minWidth game pixels wide; 0 when there is none. For a
+// rewritten shader that needs the scene's depth where the title only had the depth test (soft edges of light
+// shafts and smoke): pass it on in `user`, read it with gtex[i].Load(int3(input.pos.xy, 0)).
+// REGPU_NO_RESOLVED_DEPTH=1 (live): always 0.
+uint32_t ResolvedDepthIndex(uint32_t minWidth);
+// From the per-draw hooks (onDraw, clearBeforeDraw) only: a GPU register (dword index) as this draw sees it.
+// driver::ReadRegister reads the command processor's newest value, which can be many draws ahead.
+uint32_t DrawRegister(uint32_t index);
 } // namespace regpu

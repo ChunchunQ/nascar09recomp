@@ -44,6 +44,8 @@ struct RendererTile
     int32_t nextOrigin = 0, nextHeight = 0;
     uint32_t nextSurface = 0, nextDepthBase = ~0u;
     bool hasNext = false;
+    int32_t originX = 0; // [pes2009] screen column of the tile (REGPU_COLUMN_TILE_ORIGIN_X)
+    uint32_t surface = ~0u; // [tilesurf] RB_SURFACE_INFO of the tiled pass (~0: any), as DrawImpl's TileState
 };
 // [nascarpiecetile] Copies the command processor's next-tile state into a snapshot's tile.
 void RendererTrackNextTile(RendererTile& tile);
@@ -59,6 +61,10 @@ void RendererForceTileWiden(bool set, bool widened, const int32_t rect[4]);
 uint32_t RendererDrawWorkers();
 // The current draw is a resolve (EDRAM copy): a point the stream is not cut across.
 bool RendererIsResolveDraw();
+// [midframes] The shaders loaded last on this thread.
+void RendererCurrentShaders(uint64_t& vs, uint64_t& ps);
+// The vertex fetch constants the current vertex shader reads (how many; at most `most`).
+uint32_t RendererCurrentVertexFetches(uint32_t* out, uint32_t most);
 // Occlusion queries (EVENT_WRITE_ZPD): Begin starts counting the samples later draws pass;
 // End stops and gives the count in console samples (of the same query in the last completed
 // frame), false while there is none yet.
@@ -98,8 +104,10 @@ uint32_t RendererOcclusionBeginLogged();
 bool RendererOcclusionAnswer(uint32_t& samples, uint32_t& total, uint32_t address, uint32_t order, uint32_t& kindOrder);
 void RendererOcclusionBeginOn(uint32_t order);
 void RendererOcclusionEndOn(uint32_t address, uint32_t kindOrder);
-// Follows the tile state draws set (see DrawImpl), for the state at each piece's start.
-void RendererTrackTile(RendererTile& tile);
+// [tilesurf] The command processor's tile state (DrawImpl's TileState on this thread): a logged draw moves it on
+// as DrawImpl would (with its TileMerge answer from RendererTileWidenNow), snapshots take it, pieces start from it.
+void RendererTrackTile(uint32_t widen, const int32_t widenedRect[4]);
+void RendererGetTile(RendererTile& tile);
 void RendererSetTile(const RendererTile& tile);
 // Runs translate(i), i in [0, n), on the draw workers (and this thread), each into its own
 // command list, and executes them in order after everything recorded so far.

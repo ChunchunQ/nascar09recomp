@@ -486,8 +486,23 @@ float IntegerTallScale(float passScale)
     return passScale * (fits ? up : std::floor(total + 1e-3f)) / total;
 }
 
+// [nativetall] REGPU_NATIVE_TALL=1 (live; off by default): tall passes at the console's own size, one host texel per guest texel. For a title that smooths its shadow maps in
+// the shader: 16 fetches a guest texel apart, weighted by frac(uv * 1024). On a map drawn larger the weights belong to another grid, and faces in close-ups get hatched shadows
+// (WC2010, EA's football games of 2009-2010) although the map is sharper. Depth-only draws and copies of depth only: a tall picture (WC2010's spectator atlas) keeps the
+// scale its smaller copies have.
+bool NativeTall()
+{
+    static LiveSwitch on("REGPU_NATIVE_TALL");
+    if (!on || BigPassSize() || PassHeight() <= kHeight)
+        return false;
+    const uint32_t mode = gpureg::Get(0x2208 /* RB_MODECONTROL */) & 7; // 5: depth only, 6: copy (RB_COPY_CONTROL's source 4: depth)
+    return mode == 5 || (mode == 6 && (gpureg::Get(0x2318 /* RB_COPY_CONTROL */) & 7) == 4);
+}
+
 float PassScale()
 {
+    if (NativeTall())
+        return float(kHeight) / (float(OutputHeight()) * g_sceneScale);
     // (Asked for every scaled coordinate: memoised on what it depends on.)
     struct Memo { uint32_t surface = ~0u, color = ~0u, generation = ~0u, tallInfo = ~0u, tallHeight = ~0u, output = ~0u; float scene = -1; float result = 1; };
     thread_local Memo memo;
@@ -500,8 +515,34 @@ float PassScale()
 }
 float ScaleY() { return float(OutputHeight()) / float(kHeight) * g_sceneScale * PassScale(); }
 float ScaleWide() { return float(OutputWidth()) / float(kWidth) * g_sceneScale * PassScale(); }
-bool WidePass() { return (gpureg::Get(0x2000 /* RB_SURFACE_INFO */) & 0x3FFF) == kWidth; }
+bool FullPitch() { return (gpureg::Get(0x2000 /* RB_SURFACE_INFO */) & 0x3FFF) == kWidth; }
+bool WidePass()
+{
+    if (FullPitch())
+        return true;
+    // [wide] a column of the MSAA scene (Config::wideTilePitch)
+    const uint32_t tile = GetSettings().wideTilePitch, surface = gpureg::Get(0x2000);
+    return tile && (surface & 0x3FFF) == tile && ((surface >> 16) & 3);
+}
 float ScaleX() { return WidePass() ? ScaleWide() : ScaleY(); }
+// [wide] A draw with a view of its own from the corner of a screen-wide surface: an image drawn for later use (WC2010's spectators, 1024x512 of 1280x720), not part of the picture. Its
+// contents are not kept at 16:9 in the middle of a wider output (the spectators left their cells: empty stands). REGPU_NO_WIDE_OWN_VIEW=1 (live): as before.
+bool OwnView()
+{
+    if ((gpureg::Get(0x2206 /* PA_CL_VTE_CNTL */) & 5) != 5) // x and y scale in use
+        return false;
+    const uint32_t tl = gpureg::Get(0x2081 /* PA_SC_WINDOW_SCISSOR_TL */), br = gpureg::Get(0x2082 /* PA_SC_WINDOW_SCISSOR_BR */);
+    if ((tl & 0x3FFF3FFF) || ((br & 0x3FFF) >= kWidth && ((br >> 16) & 0x3FFF) >= kHeight))
+        return false;
+    auto size = [](uint32_t i) {
+        const uint32_t v = gpureg::Get(i);
+        float f;
+        memcpy(&f, &v, sizeof(f));
+        return std::fabs(f) * 2.0f;
+    };
+    static LiveSwitch off("REGPU_NO_WIDE_OWN_VIEW");
+    return !off && (size(0x210F /* PA_CL_VPORT_XSCALE */) < float(kWidth) - 2.0f || size(0x2111 /* PA_CL_VPORT_YSCALE */) < float(kHeight) - 2.0f);
+}
 LONG HostX(LONG v) { return LONG(std::lround(double(v) * ScaleX())); }
 LONG HostY(LONG v) { return LONG(std::lround(double(v) * ScaleY())); }
 D3D12_RECT ToHost(const D3D12_RECT& r)
@@ -646,6 +687,7 @@ struct ResolvedTexture
     // later puts something else there (a CPU-made texture), the resolve is stale (see ResolvedFor).
     uint64_t memHash = 0, memChecked = 0;
     bool stale = false;
+    bool linearNoted = false; // a linear fetch at this address has been logged (ResolvedFor)
     uint32_t guestBpp = 4; // bytes per pixel of the guest image: the hash covers only its memory
     uint32_t guestFormat = 0; // the copy's destination format (RB_COPY_DEST_INFO bits 7-12)
     bool plain8888 = false; // copied from a k_8_8_8_8 surface to a k_8_8_8_8 image: its bytes aren't gamma (see the gamma-signed fetches)
@@ -1892,7 +1934,7 @@ void InitDepthBlit()
     params[0].DescriptorTable.pDescriptorRanges = &range;
     params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
     params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-    params[1].Constants.Num32BitValues = 7;
+    params[1].Constants.Num32BitValues = 9; // [blitsalt] eight and the salt
     params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
     D3D12_ROOT_SIGNATURE_DESC rs{};
     rs.NumParameters = 2;
@@ -1907,7 +1949,14 @@ void InitDepthBlit()
 Texture2D<float> depthTex : register(t0);
 Texture2D<float4> colorTex : register(t0);
 // srcRow: the surface row the image's first written row comes from (a band of a taller image, BlitResolve).
-cbuffer Blit : register(b0) { float scale; uint swapRB; uint clampDest; float destMin; float destMax; uint toGamma; int srcRow; };
+// [blitsalt] XORed with a number of this draw (SetBlitConstants): constants that hold still are built into the shader by NVIDIA's driver.
+cbuffer Blit : register(b0) { uint4 raw0; uint4 raw1; uint salt; };
+static const float scale = asfloat(raw0.x ^ salt), destMin = asfloat(raw0.w ^ salt), destMax = asfloat(raw1.x ^ salt);
+static const uint swapRB = raw0.y ^ salt, clampDest = raw0.z ^ salt, toGamma = raw1.y ^ salt, edge = raw1.w ^ salt;
+static const int srcRow = int(raw1.z ^ salt);
+// edge: the first column (low byte) and row (high byte) every draw surely covered, stretched over the ones before (BlitResolve).
+// (High half of srcRow: the image column the rectangle lands at, [nobk-wideatlas].)
+int2 Src(float4 pos) { return max(int2(pos.x - (srcRow >> 16), pos.y - (srcRow & 0xFFFF)), int2(edge & 0xFFu, edge >> 8)); }
 // Xenia's LinearToPWLGamma: what a k_8_8_8_8_GAMMA surface holds in memory.
 float LinearToPWLGamma(float l)
 {
@@ -1932,7 +1981,7 @@ float4 vs(uint id : SV_VertexID) : SV_Position
 }
 float ps(float4 pos : SV_Position) : SV_Target
 {
-    return depthTex.Load(int3(int2(pos.x, pos.y - srcRow), 0));
+    return depthTex.Load(int3(Src(pos), 0));
 }
 Texture2D<uint2> stencilTex : register(t1);
 // 20e4 (D24FS8): 4-bit exponent biased by 15, 20-bit mantissa, [0, 2).
@@ -1947,17 +1996,18 @@ uint Encode20e4(float v)
 }
 float4 psPack(float4 pos : SV_Position) : SV_Target
 {
-    float z = depthTex.Load(int3(int2(pos.x, pos.y - srcRow), 0));
-    uint st = stencilTex.Load(int3(int2(pos.x, pos.y - srcRow), 0)).g;
+    float z = depthTex.Load(int3(Src(pos), 0));
+    uint st = stencilTex.Load(int3(Src(pos), 0)).g;
     uint d = swapRB != 0 ? Encode20e4(z) : uint(round(saturate(z) * 16777215.0));
     return float4(float(st & 0xFFu), float(d & 0xFFu), float((d >> 8) & 0xFFu), float(d >> 16)) / 255.0;
 }
 float4 psColor(float4 pos : SV_Position) : SV_Target
 {
-    float4 c = colorTex.Load(int3(int2(pos.x, pos.y - srcRow), 0)) * scale;
+    float4 c = colorTex.Load(int3(Src(pos), 0)) * scale;
     if (clampDest) c = clamp(c, destMin, destMax);
     if (toGamma & 1u) c.rgb = float3(LinearToPWLGamma(c.r), LinearToPWLGamma(c.g), LinearToPWLGamma(c.b));
     if (toGamma & 2u) c.a = round(saturate(c.a) * 3.0) / 3.0; // a 2-bit alpha destination (k_2_10_10_10)
+    if (toGamma & 4u) c = c.aaaa; // [pes2009] a k_8 destination that takes the source's alpha (REGPU_K8_RESOLVE_ALPHA)
     return swapRB ? c.bgra : c;
 }
 )";
@@ -2005,7 +2055,14 @@ float4 psColor(float4 pos : SV_Position) : SV_Target
 Texture2DMS<float, SAMPLES> depthMs : register(t0);
 Texture2DMS<float4, SAMPLES> colorMs : register(t0);
 // srcRow: the surface row the image's first written row comes from (a band of a taller image, BlitResolve).
-cbuffer Blit : register(b0) { float scale; uint swapRB; uint clampDest; float destMin; float destMax; uint toGamma; int srcRow; };
+// [blitsalt] XORed with a number of this draw (SetBlitConstants): constants that hold still are built into the shader by NVIDIA's driver.
+cbuffer Blit : register(b0) { uint4 raw0; uint4 raw1; uint salt; };
+static const float scale = asfloat(raw0.x ^ salt), destMin = asfloat(raw0.w ^ salt), destMax = asfloat(raw1.x ^ salt);
+static const uint swapRB = raw0.y ^ salt, clampDest = raw0.z ^ salt, toGamma = raw1.y ^ salt, edge = raw1.w ^ salt;
+static const int srcRow = int(raw1.z ^ salt);
+// edge: the first column (low byte) and row (high byte) every draw surely covered, stretched over the ones before (BlitResolve).
+// (High half of srcRow: the image column the rectangle lands at, [nobk-wideatlas].)
+int2 Src(float4 pos) { return max(int2(pos.x - (srcRow >> 16), pos.y - (srcRow & 0xFFFF)), int2(edge & 0xFFu, edge >> 8)); }
 // Xenia's LinearToPWLGamma: what a k_8_8_8_8_GAMMA surface holds in memory.
 float LinearToPWLGamma(float l)
 {
@@ -2030,17 +2087,18 @@ float4 vs(uint id : SV_VertexID) : SV_Position
 }
 float ps(float4 pos : SV_Position) : SV_Target
 {
-    return depthMs.Load(int2(pos.x, pos.y - srcRow), 0);
+    return depthMs.Load(Src(pos), 0);
 }
 float4 psColor(float4 pos : SV_Position) : SV_Target
 {
     float4 c = 0;
     [unroll] for (int i = 0; i < SAMPLES; i++)
-        c += colorMs.Load(int2(pos.x, pos.y - srcRow), i);
+        c += colorMs.Load(Src(pos), i);
     c = c / SAMPLES * scale;
     if (clampDest) c = clamp(c, destMin, destMax);
     if (toGamma & 1u) c.rgb = float3(LinearToPWLGamma(c.r), LinearToPWLGamma(c.g), LinearToPWLGamma(c.b));
     if (toGamma & 2u) c.a = round(saturate(c.a) * 3.0) / 3.0; // a 2-bit alpha destination (k_2_10_10_10)
+    if (toGamma & 4u) c = c.aaaa; // [pes2009] a k_8 destination that takes the source's alpha (REGPU_K8_RESOLVE_ALPHA)
     return swapRB ? c.bgra : c;
 }
 )";
@@ -2483,8 +2541,14 @@ void ApplyOutputSize()
         return;
     Settings& st = GetSettings();
     const uint32_t w = uint32_t(request >> 32), h = uint32_t(request);
+    // [wide] The same size with another forced aspect (Config::aspectW / aspectH, 16:9 between bars on a 21:9 screen) is a new picture size too.
     if (w == st.width && h == st.height)
+    {
+        uint32_t rw = 0, rh = 0;
+        RenderSize(rw, rh);
+        if (rw == OutputWidth() && rh == OutputHeight())
         return;
+    }
     WaitGpuIdle();
     st.width = w;
     st.height = h;
@@ -2610,6 +2674,23 @@ Renderer::Surface& GetSurface(bool depth, uint32_t base)
 // (the list must be open).
 FrameResources& Frame();
 
+// [blitsalt] The constants of the full-screen helper passes (resolves, depth pack, depth rescale), XORed with a number that is another one every
+// draw; the shaders undo it. While the card is the bottleneck, NVIDIA's driver measures constants and recompiles hot shaders in the background with
+// the values that held still built in, and goes on with them after they change (GRAPHICS.md 41, the constant salt of the title's own draws). Pure's
+// depth was decoded with the scale of another resolution after that: ghosts and squares in its motion blur until the game was started again.
+// REGPU_NO_BLIT_SALT=1 (live): the salt stays 0.
+void SetBlitConstants(const uint32_t* values, uint32_t count)
+{
+    static LiveSwitch off("REGPU_NO_BLIT_SALT");
+    static std::atomic<uint32_t> next{ 0x9E3779B9u };
+    const uint32_t salt = off ? 0u : next.fetch_add(0x6D2B79F5u, std::memory_order_relaxed);
+    uint32_t out[9];
+    for (uint32_t i = 0; i < 8; i++)
+        out[i] = (i < count ? values[i] : 0u) ^ salt;
+    out[8] = salt;
+    C().list->SetGraphicsRoot32BitConstants(1, 9, out, 0);
+}
+
 void PassMark(const char* fmt, uint32_t a, uint32_t b)
 {
     if (!g_gpuPasses || !g_passQueries || !C().list)
@@ -2710,6 +2791,95 @@ LiveSwitch g_sw_REGPU_TRACE_TILES("REGPU_TRACE_TILES");
 LiveSwitch g_sw_REGPU_TRACE_TILE_WIDEN("REGPU_TRACE_TILE_WIDEN");
 LiveSwitch g_sw_REGPU_TILE_SHIFT_WY("REGPU_TILE_SHIFT_WY");     // [nascar]
 LiveSwitch g_sw_REGPU_TRACE_TILE_DRAWS("REGPU_TRACE_TILE_DRAWS"); // [nascar]
+// [pes2009] REGPU_TRACE_COLUMN_TILES=1: side-by-side (column) tile diagnostics. Every colour / depth resolve with
+// its window offset, scissor, column decision and the image it lands in; resolves dropped as outside the tile;
+// blits dropped; draws counted by (surface, window offset, scissor) every 120th frame; the first fetch of each
+// resolved image (or of an address inside one). PES 2009's menu: only the left half of a 2-tile 2x MSAA UI
+// layer showed.
+// REGPU_TRACE_COLUMN_TILES_MAX=<lines>: at most that many lines of each kind (resolves, dropped copies, draw
+// summaries, fetches; default 600 each).
+// REGPU_TRACE_COLUMN_TILES_AFTER=<seconds>: nothing before that long after the first resolve or draw (past the boot).
+// REGPU_TRACE_COLUMN_SURFACE=<hex RB_SURFACE_INFO>: resolves and draws of that surface only (fetches: all).
+LiveSwitch g_sw_REGPU_TRACE_COLUMN_TILES("REGPU_TRACE_COLUMN_TILES");
+enum ColumnTraceKind { kColumnResolve, kColumnDropped, kColumnDraws, kColumnFetch, kColumnKinds };
+// Whether a line of that kind may be written now (time, then budget).
+bool ColumnTraceStarted()
+{
+    static const auto start = std::chrono::steady_clock::now();
+    static const double after = getenv("REGPU_TRACE_COLUMN_TILES_AFTER") ? atof(getenv("REGPU_TRACE_COLUMN_TILES_AFTER")) : 0.0;
+    return after <= 0 || std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count() >= after;
+}
+bool ColumnTraceBudget(ColumnTraceKind kind)
+{
+    if (!ColumnTraceStarted())
+        return false;
+    static const int max = getenv("REGPU_TRACE_COLUMN_TILES_MAX") ? atoi(getenv("REGPU_TRACE_COLUMN_TILES_MAX")) : 600;
+    static std::atomic<int> used[kColumnKinds]{};
+    return used[kind].fetch_add(1, std::memory_order_relaxed) < max;
+}
+// The surface filter (REGPU_TRACE_COLUMN_SURFACE): true when this surface is traced.
+bool ColumnTraceSurface(uint32_t surface)
+{
+    static const char* v = getenv("REGPU_TRACE_COLUMN_SURFACE");
+    static const uint32_t only = v && *v ? uint32_t(strtoul(v, nullptr, 16)) : 0;
+    return !only || surface == only;
+}
+// [pes2009] Draws by surface, colour base, window offset, bits, RB_DEPTHCONTROL (dc) and scissor (before and after the tile's clip),
+// logged for one frame in 120 (REGPU_TRACE_COLUMN_TILES). bits: 1 vertex window offset on, 2 scissor
+// window-offset disable, 4 full-pass scissor (a tile-relative candidate), 8 moved in x (REGPU_COLUMN_TILE_ORIGIN_X),
+// 16 moved in y. originX: the tile column the draw thread holds.
+void ColumnTraceDraw(uint32_t offsetReg, const D3D12_RECT& scissorIn, const D3D12_RECT& scissorOut, uint32_t flags, int32_t originX)
+{
+    const uint32_t surface = gpureg::Get(RB_SURFACE_INFO);
+    if (!ColumnTraceSurface(surface))
+        return;
+    using Key = std::tuple<uint32_t, uint32_t, uint32_t, uint32_t, int32_t, std::tuple<LONG, LONG, LONG, LONG>, std::tuple<LONG, LONG, LONG, LONG>, uint32_t>;
+    static std::mutex mutex;
+    static std::map<Key, uint32_t> counts;
+    static uint64_t frame = 0;
+    const uint32_t bits = ((gpureg::Get(PA_SU_SC_MODE_CNTL) >> 16) & 1) | (gpureg::Get(PA_SC_WINDOW_SCISSOR_TL) >> 31) << 1 | flags;
+    std::lock_guard lock(mutex);
+    if (frame != g_r.frame)
+    {
+        if (frame && frame % 120 == 0 && !counts.empty() && ColumnTraceBudget(kColumnDraws))
+        {
+            std::string text;
+            int n = 0;
+            for (const auto& [k, c] : counts)
+            {
+                if (n++ == 64)
+                {
+                    text += " ...";
+                    break;
+                }
+                const auto& [i0, i1, i2, i3] = std::get<5>(k);
+                const auto& [o0, o1, o2, o3] = std::get<6>(k);
+                char item[200];
+                snprintf(item, sizeof(item), " [surf %08X col %03X wo %08X b%u ox %d dc %08X %ld,%ld-%ld,%ld", std::get<0>(k), std::get<3>(k), std::get<1>(k),
+                    std::get<2>(k), int(std::get<4>(k)), std::get<7>(k), long(i0), long(i1), long(i2), long(i3));
+                text += item;
+                if (std::get<5>(k) != std::get<6>(k))
+                {
+                    snprintf(item, sizeof(item), " -> %ld,%ld-%ld,%ld", long(o0), long(o1), long(o2), long(o3));
+                    text += item;
+                }
+                text += "]=" + std::to_string(c);
+                if (text.size() > 1700) // (regpu.log lines are cut at 2 KB: go on in another line)
+                {
+                    Log("column: frame %llu draws:%s", (unsigned long long)frame, text.c_str());
+                    text.clear();
+                }
+            }
+            Log("column: frame %llu draws (b: 1 vertex window offset, 2 scissor offset disable, 4 full scissor, 8 moved in x, 16 moved in y):%s",
+                (unsigned long long)frame, text.c_str());
+        }
+        counts.clear();
+        frame = g_r.frame;
+    }
+    counts[Key{ surface, offsetReg, bits, gpureg::Get(RB_COLOR_INFO) & 0xFFF, originX,
+        { scissorIn.left, scissorIn.top, scissorIn.right, scissorIn.bottom }, { scissorOut.left, scissorOut.top, scissorOut.right, scissorOut.bottom },
+        gpureg::Get(0x2200 /* RB_DEPTHCONTROL */) }]++;
+}
 
 // Each thread remembers this frame's descriptors (eviction only takes ones unused for frames).
 // kind: 0 2D, 1 cube, 2 3D.
@@ -2731,6 +2901,21 @@ UINT BindlessIndex(ID3D12Resource* resource, DXGI_FORMAT format, uint32_t kind)
     if (RendererDrawWorkers())
         shared.Put(key, g_r.frame, index);
     return index;
+}
+
+// [resolveddepth] regpu.h ResolvedDepthIndex.
+UINT ResolvedDepthIndexImpl(uint32_t minWidth)
+{
+    static LiveSwitch off("REGPU_NO_RESOLVED_DEPTH");
+    if (off)
+        return 0;
+    std::lock_guard textureLock(g_textureMutex);
+    const ResolvedTexture* newest = nullptr;
+    for (const auto& [base, image] : g_r.resolved)
+        if (image.resource && image.format == DXGI_FORMAT_R32_FLOAT && image.frame == g_r.frame && image.width >= minWidth &&
+            (!newest || image.serial > newest->serial))
+            newest = &image;
+    return newest ? BindlessIndex(newest->resource.Get(), DXGI_FORMAT_R32_FLOAT, 0) : 0;
 }
 
 UINT BindlessIndexLocked(ID3D12Resource* resource, DXGI_FORMAT format, uint32_t kind)
@@ -2908,6 +3093,18 @@ void BeginFrameIfNeeded()
         WaitFenceValue(f.fence, INFINITE);
         g_gpuWaitSeconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - w0).count();
     }
+    // [prevring] (UCL 06-07, 27 Dec 2026) The motion variants read last frame's vertex constants in last frame's ring (vcPrev, b2). This slot's ring was
+    // last frame's for the frame after it, which can still be on the GPU while we start to overwrite it (three frames in flight, the card the slower
+    // side: DLSS / FSR / DLSS5 NR). Those draws got motion made of the new frame's constants, the upscaler dropped its history there and the raw,
+    // jittered columns showed: dark lines over the pitch, tile by tile, several times a second. REGPU_NO_PREV_RING_WAIT=1 (live): as before.
+    static LiveSwitch noPrevRingWait("REGPU_NO_PREV_RING_WAIT");
+    if (GetSettings().upscaler != Settings::Upscaler::Off && !noPrevRingWait)
+        if (const FrameResources& reader = g_r.frames[(g_r.frameIndex + 1) % kFrames]; g_r.fence->GetCompletedValue() < reader.fence)
+        {
+            const auto w0 = std::chrono::steady_clock::now();
+            WaitFenceValue(reader.fence, INFINITE);
+            g_gpuWaitSeconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - w0).count();
+        }
     f.garbage.clear();
     ApplyOutputSize(); // (a new resolution: between frames)
     ApplyMsaa(); // [mk9livemsaa]
@@ -3388,7 +3585,8 @@ UINT64 UploadGuest(uint32_t guest, uint32_t bytes)
     if (g_perfTiming) g_uploadStats.hashed += bytes;
     // REGPU_TRACE_UPLOADS=1: the ranges hashed most (bytes and uses a frame), every 240 frames. FH1 free
     // roam: one 32 KB vertex range used by 352 draws a frame is 40% of the ~26 MB.
-    if (static const bool traceUploads = getenv("REGPU_TRACE_UPLOADS") != nullptr; traceUploads)
+    static LiveSwitch traceUploadsLive("REGPU_TRACE_UPLOADS_LIVE"); // [parsettle] the same, switched while the game runs
+    if (static const bool traceUploads = getenv("REGPU_TRACE_UPLOADS") != nullptr; traceUploads || traceUploadsLive)
     {
         static std::mutex m;
         static std::unordered_map<uint64_t, std::pair<uint64_t, uint64_t>> byKey; // hashed bytes, uses
@@ -3409,6 +3607,16 @@ UINT64 UploadGuest(uint32_t guest, uint32_t bytes)
             byKey.clear();
             lastFrame = g_r.frame;
         }
+    }
+    // [bigtrace] REGPU_TRACE_BIG_UPLOADS_LIVE: the uses of ranges of 256 KB and more, 400 lines (in the frame: a
+    // reuse of this frame's copy, or a copy because the range is new this frame or changed since its last use)
+    static LiveSwitch traceBig("REGPU_TRACE_BIG_UPLOADS_LIVE");
+    if (traceBig && bytes >= (256u << 10))
+    {
+        static std::atomic<int> left{ 400 };
+        if (left-- > 0)
+            Log("bigupload: frame %llu %08X %u bytes: %s", (unsigned long long)g_r.frame, guest, bytes,
+                !known ? "first use this frame" : known->second == sample ? "reuse" : "CHANGED since its last use this frame");
     }
     if (known && known->second == sample)
     {
@@ -5261,10 +5469,20 @@ bool ScreenPassMustDraw()
     return g_screenPassDraw && !skipScreenPasses;
 }
 
+// [bakeonce] Set by the draw: its surface is much narrower than the screen (pitch up to 512). Titles make pictures there once and
+// keep them (PES 2009: while a match loads); a draw left out while its shader or pipeline built left the pitch a third darker for
+// the whole match. REGPU_SKIP_SMALL_TARGETS=1: skippable like the rest, as before.
+thread_local bool g_smallTargetDraw = false;
+bool SmallTargetMustDraw()
+{
+    static LiveSwitch skipSmall("REGPU_SKIP_SMALL_TARGETS");
+    return g_smallTargetDraw && !skipSmall;
+}
+
 bool SkippableDraw(bool depthOnly, uint32_t blend)
 {
     static LiveSwitch noSkip("REGPU_NO_SKIP_BLENDED");
-    if (noSkip || depthOnly)
+    if (noSkip || depthOnly || SmallTargetMustDraw())
         return false;
     // Not these: the pipelines are tiny and a dropped clear or reset leaves the last frame's stencil or colour
     // for later passes to draw through (FH1's minimap came out as white blobs for a moment when the world
@@ -5396,7 +5614,7 @@ ID3D12Resource* GetVolumeTexture(const TextureFetch& fetch, DXGI_FORMAT& format)
     cached.checkedFrame = g_r.frame;
     format = DXGI_FORMAT_R8G8B8A8_UNORM;
     const uint8_t* source = GuestPtr<uint8_t>(GpuPhysToGuest(fetch.Address()));
-    const uint64_t hash = ContentHash(source, TextureSourceSize(fetch)) ^ (uint64_t(fetch.Swizzle()) << 8) ^ (uint64_t(fetch.Endian()) << 44);
+    const uint64_t hash = ContentHash(source, TextureSourceSize(fetch), 260) ^ (uint64_t(fetch.Swizzle()) << 8) ^ (uint64_t(fetch.Endian()) << 44);
     if (cached.resource && cached.contentHash == hash)
         return cached.resource.Get();
     if (!cached.resource || cached.width != w || cached.height != h || cached.resource->GetDesc().DepthOrArraySize != d)
@@ -5606,8 +5824,10 @@ ID3D12Resource* GetCubeTexture(const TextureFetch& fetch, DXGI_FORMAT& format)
     else
     {
         // Static: hash all six faces, decode on change.
+        static LiveSwitch oldStaging("REGPU_NO_CUBE_FACE_STAGING"); // [cubefaces] below
         const uint8_t* source = GuestPtr<uint8_t>(GpuPhysToGuest(fetch.Address()));
-        uint64_t hash = ContentHash(source, size_t(stride) * 6) ^ (uint64_t(fetch.Swizzle()) << 8) ^ (uint64_t(fetch.Endian()) << 44) ^ (uint64_t(mips) << 52);
+        uint64_t hash = ContentHash(source, size_t(stride) * 6, 260) ^ (uint64_t(fetch.Swizzle()) << 8) ^ (uint64_t(fetch.Endian()) << 44) ^ (uint64_t(mips) << 52) ^
+                        (uint64_t(bool(oldStaging)) << 63);
         // Each level's face address: level 0 at the base, levels 1+ from the mip address, every level
         // holding its six faces one after another.
         uint32_t levelBase[16]{}, levelStride[16]{};
@@ -5632,6 +5852,10 @@ ID3D12Resource* GetCubeTexture(const TextureFetch& fetch, DXGI_FORMAT& format)
         if (offset == ~0ull)
             return nullptr;
         C().list->ResourceBarrier(1, &b);
+        // [cubefaces] Every level of every face is staged at its own place, one after another, and copied from there. The
+        // copy of level 0 used to read the running position while the face was written at offset + faceBytes * i: all six
+        // faces showed face 0 (one level), or level 0 came from other levels' bytes (mips), so reflections and ambient
+        // light read from memory were wrong. REGPU_NO_CUBE_FACE_STAGING=1 (live, part of the hash): the old placement.
         UINT64 at = offset;
         for (uint32_t i = 0; i < 6; i++)
             for (UINT16 l = 0; l < mips; l++)
@@ -5672,8 +5896,9 @@ ID3D12Resource* GetCubeTexture(const TextureFetch& fetch, DXGI_FORMAT& format)
                 snprintf(name, sizeof(name), "out/cube/%08X_face%u_stride%X.png", fetch.Address(), i, stride);
                 WritePng(name, w, h, rgba);
             }
+            const UINT64 staged = oldStaging ? offset + faceBytes * i : at;
             for (uint32_t y = 0; y < h; y++)
-                memcpy(Frame().ringCpu + offset + faceBytes * i + UINT64(y) * rowPitch, &rgba[size_t(y) * w * 4], size_t(w) * 4);
+                memcpy(Frame().ringCpu + staged + UINT64(y) * rowPitch, &rgba[size_t(y) * w * 4], size_t(w) * 4);
             D3D12_TEXTURE_COPY_LOCATION dst{}, src{};
             dst.pResource = cached.resource.Get();
             dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
@@ -5683,6 +5908,8 @@ ID3D12Resource* GetCubeTexture(const TextureFetch& fetch, DXGI_FORMAT& format)
             src.PlacedFootprint.Offset = at;
             src.PlacedFootprint.Footprint = { DXGI_FORMAT_R8G8B8A8_UNORM, w, h, 1, rowPitch };
             C().list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+            if (!oldStaging)
+                at += faceBytes;
         }
         cached.contentHash = hash;
     }
@@ -5709,7 +5936,11 @@ ID3D12Resource* ResolvedMipChain(const TextureFetch& fetch, const ResolvedTextur
         if (!r || r->format != level0.format || r->width < lw || r->height < lh)
             break;
         levels.push_back(r);
-        const uint32_t bytes = ((lw + 31) & ~31u) * ((lh + 31) & ~31u) * bpp;
+        // [nobk-widefetch] In guest memory a level is as wide as the fetch declares and as deep as its guest format: a fetch wider than the
+        // resolved image, or a 16-bit image kept as RGBA8 here, looked for its third level at a wrong address and lost it.
+        static LiveSwitch narrowOnly("REGPU_NARROW_DECLARED_ONLY");
+        const uint32_t gw = narrowOnly ? lw : std::max(fetch.Width() >> i, lw), gh = narrowOnly ? lh : std::max(fetch.Height() >> i, lh);
+        const uint32_t bytes = ((gw + 31) & ~31u) * ((gh + 31) & ~31u) * (narrowOnly ? bpp : std::max(level0.guestBpp, 1u));
         address += std::max((bytes + 4095) & ~4095u, 4096u);
     }
     if (levels.size() < 2)
@@ -5867,7 +6098,60 @@ const ResolvedTexture* ResolvedFor(const TextureFetch& fetch)
     const char* name = TextureFormatName(fetch.Format());
     if (name && (strncmp(name, "DXT", 3) == 0 || strncmp(name, "DXN", 3) == 0 || strncmp(name, "CTX", 3) == 0))
         return nullptr;
-    return ResolveCurrent(fetch.Address());
+    ResolvedTexture* r = ResolveCurrent(fetch.Address());
+    // [pes2009] EDRAM copies always write tiled images, so a linear fetch at the address of an old resolve reads a picture
+    // the CPU has put there since. The memory check above misses it when the new bytes equal the old ones (it hashes guest
+    // memory, which a resolve here does not touch): PES 2009 bakes a kit picture, frees it and writes a player's name there,
+    // and his name plate showed a piece of the kit picture. REGPU_LINEAR_READS_RESOLVE=1: off (live).
+    static LiveSwitch linearReads("REGPU_LINEAR_READS_RESOLVE");
+    if (r && !fetch.Tiled() && r->frame + 8 < g_r.frame && !linearReads)
+    {
+        static std::atomic<uint32_t> logged{ 0 };
+        if (!r->linearNoted && logged < 40)
+        {
+            r->linearNoted = true;
+            logged++;
+            Log("renderer: %08X (%s %ux%u, linear) reads memory, not the %ux%u image resolved there %llu frames ago", fetch.Address(), name ? name : "?",
+                fetch.Width(), fetch.Height(), r->width, r->height, (unsigned long long)(g_r.frame - r->frame));
+        }
+        return nullptr;
+    }
+    return r;
+}
+
+// [pes2009] REGPU_TRACE_COLUMN_TILES: the first fetch (by address and size) of a resolved image, or of an address
+// inside one (a fetch of one tile's part would not find the image).
+void ColumnTraceFetch(const TextureFetch& fetch, const ResolvedTexture* hit)
+{
+    const uint32_t address = fetch.Address() & 0x1FFFFFFF;
+    if (!ColumnTraceStarted()) // (before the seen set: fetches during the boot stay unseen)
+        return;
+    {
+        static std::mutex mutex;
+        static std::set<uint64_t> seen;
+        std::lock_guard lock(mutex);
+        if (seen.size() > 4096 || !seen.insert(uint64_t(address) << 32 | uint64_t(fetch.Width()) << 16 | fetch.Height()).second)
+            return;
+    }
+    uint32_t inside = 0;
+    const ResolvedTexture* in = nullptr;
+    if (!hit)
+        for (const auto& [b, r] : g_r.resolved)
+            if (r.resource && address > b && address < b + r.width * r.height * std::max(r.guestBpp, 1u))
+            {
+                inside = b;
+                in = &r;
+                break;
+            }
+    if ((!hit && !in) || !ColumnTraceBudget(kColumnFetch))
+        return;
+    if (hit)
+        Log("column: fetch %08X %ux%u (format %u) reads the resolved image %ux%u (host %ux%u, last resolved frame %llu, now %llu)", address, fetch.Width(),
+            fetch.Height(), fetch.Format(), hit->width, hit->height, hit->hostWidth, hit->hostHeight, (unsigned long long)hit->frame,
+            (unsigned long long)g_r.frame);
+    else
+        Log("column: fetch %08X %ux%u (format %u) is inside the resolved image %08X %ux%u (+%X) and reads memory, not the image", address, fetch.Width(),
+            fetch.Height(), fetch.Format(), inside, in->width, in->height, address - inside);
 }
 
 // The guest bytes a texture check hashes, and how densely.
@@ -5881,13 +6165,20 @@ void TextureHashSpan(const TextureFetch& fetch, uint32_t w, uint32_t h, const ui
     // Small textures (icons, thumbnails) are hashed densely, big ones sampled: a change confined
     // to a few dwords must not slip between the samples.
     stride = bytes <= (64u << 10) ? 4 : bytes <= (512u << 10) ? 64 : 256;
-    // [euro2008] (port kit regpu-linear-dense-hash.patch, GRAPHICS.md 20; NASCAR 8 Dec: the menu footer "Select" came
-    // out as "Seiec}" / "FIFL": EA's CPU-written glyph atlas got new letters between the 64-byte samples, so old
-    // glyphs were drawn) Linear (untiled) textures are the ones the CPU rewrites while the game runs: hash them densely;
-    // tiled ones (streamed, static) stay sampled. REGPU_LINEAR_SAMPLED_HASH=1: the old sampling for linear ones (A/B).
+    // [euro2008] Linear (untiled) textures are the ones the CPU rewrites while the game runs: glyph caches (EA's
+    // 1024x256 k_8 font atlas got new letters between the 64-byte samples: missing letters, a clock showing "00:"),
+    // bone-matrix textures. Hash them densely; tiled ones (streamed, static) stay sampled.
+    // REGPU_LINEAR_SAMPLED_HASH=1: the old sampling for linear textures too (A/B).
     static LiveSwitch linearSampled("REGPU_LINEAR_SAMPLED_HASH");
     if (!fetch.Tiled() && !linearSampled)
         stride = 4;
+    // [wc2010] Never a multiple of a compressed block (8 or 16 bytes): every sample then read the same dword of its
+    // block, for DXT4/5 the alpha end points, the same in every opaque picture. A new picture at an old one's address
+    // went unnoticed (WC2010: the stadium preview kept the first stadium's picture).
+    // REGPU_ALIGNED_TEXTURE_SAMPLES=1: the old places (A/B).
+    static LiveSwitch alignedSamples("REGPU_ALIGNED_TEXTURE_SAMPLES");
+    if (stride > 4 && !alignedSamples)
+        stride += 4;
 }
 
 // Decodes (if changed) and uploads a texture; returns its resource.
@@ -6089,10 +6380,11 @@ ID3D12Resource* GetTextureLocked(const TextureFetch& fetch, DXGI_FORMAT& format,
     if (bc)
     {
         static const DXGI_FORMAT bcFormats[] = { DXGI_FORMAT_UNKNOWN, DXGI_FORMAT_BC1_UNORM, DXGI_FORMAT_BC2_UNORM, DXGI_FORMAT_BC3_UNORM,
-            DXGI_FORMAT_BC4_UNORM, DXGI_FORMAT_BC5_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16_UNORM };
+            DXGI_FORMAT_BC4_UNORM, DXGI_FORMAT_BC5_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16_UNORM,
+            DXGI_FORMAT_R32G32B32A32_FLOAT }; // [euro2008] kind 8: k_32_32_32_32_FLOAT
         const DXGI_FORMAT bcFormat = bcFormats[bc];
         // Kinds 6 and 7 are uncompressed: one-texel blocks of 8 or 2 bytes.
-        const uint32_t blockBytes = bc == 7 ? 2 : bc == 1 || bc == 4 || bc == 6 ? 8 : 16, bs = bc >= 6 ? 1 : 4;
+        const uint32_t blockBytes = bc == 7 ? 2 : bc == 1 || bc == 4 || bc == 6 ? 8 : 16, bs = bc >= 6 ? 1 : 4; // [euro2008] kind 8: 16
         D3D12_RESOURCE_BARRIER b{};
         b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
         b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
@@ -6444,6 +6736,31 @@ bool BuildIndexList(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize, std:
                 out.push_back(0x80000000u | (role << 29) | pos);
         }
         return true;
+    case 18: // [tess] quad patches (tessellation on): a grid of f x f quads per patch, see hlsl.cpp
+    {
+        // The factor: REGPU_TESS_FACTOR (default 8); the HOS registers are logged once for a later exact mode.
+        static const uint32_t f = std::clamp(getenv("REGPU_TESS_FACTOR") ? atoi(getenv("REGPU_TESS_FACTOR")) : 8, 1, 62);
+        static bool logged = false;
+        if (!logged)
+        {
+            logged = true;
+            Log("tess: quad patches, factor %u (registers 2284-2288: %08X %08X %08X %08X %08X)", f, gpureg::Get(0x2284), gpureg::Get(0x2285),
+                gpureg::Get(0x2286), gpureg::Get(0x2287), gpureg::Get(0x2288));
+        }
+        static LiveSwitch noTess("REGPU_NO_TESS");
+        if (noTess)
+            return false;
+        out.reserve(size_t(count) * f * f * 6);
+        for (uint32_t i = 0; i < count; i++)
+        {
+            const uint32_t patch = g[i] & 0xFFF;
+            auto v = [&](uint32_t u, uint32_t w) { return 0x40000000u | (f << 24) | (patch << 12) | (u << 6) | w; };
+            for (uint32_t u = 0; u < f; u++)
+                for (uint32_t w = 0; w < f; w++)
+                    out.insert(out.end(), { v(u, w), v(u + 1, w), v(u + 1, w + 1), v(u, w), v(u + 1, w + 1), v(u, w + 1) });
+        }
+        return true;
+    }
     default:
         return false;
     }
@@ -6503,6 +6820,7 @@ struct TileState
     int originY = 0;
     D3D12_RECT rect{ 0, 0, 1 << 14, 1 << 14 };
     uint32_t surface = ~0u; // RB_SURFACE_INFO of the tiled pass (~0: any)
+    int originX = 0; // [pes2009] screen column of the tile: tiles side by side (REGPU_COLUMN_TILE_ORIGIN_X)
 };
 thread_local TileState g_tile;
 // [nascar] The next tile of a tile pass, learned from the tile resolves (NASCAR 09: 4x MSAA 720p in three tiles). The title
@@ -6887,7 +7205,7 @@ void EnsureResolved(ResolvedTexture& dest, uint32_t width, uint32_t height, uint
 // 16-bit fixed formats); null none. destRow: the image row the surface's rect lands at (0: its own
 // row; a band of a taller image lands destRow rows down).
 void BlitResolve(bool depth, uint32_t base, uint32_t width, uint32_t height, DXGI_FORMAT format, const D3D12_RECT& rect, float scale, bool swapRB = false,
-    const float* destRange = nullptr, uint32_t toGamma = 0, LONG destRow = 0)
+    const float* destRange = nullptr, uint32_t toGamma = 0, LONG destRow = 0, LONG destCol = 0)
 {
     // REGPU_FREEZE_RESOLVES=<hex base>[,<hex base>...]: those images keep what they hold, later resolves
     // to them are skipped (debug: does a flicker come from an image's redraws?). Read every resolve, so
@@ -6931,10 +7249,16 @@ void BlitResolve(bool depth, uint32_t base, uint32_t width, uint32_t height, DXG
         NoteResolvedMemory(base, dest);
     dest.frame = g_r.frame;
     // The image rectangle written (the surface's rect, destRow rows down).
-    const D3D12_RECT sr{ rect.left, rect.top + destRow, std::min<LONG>(rect.right, width), std::min<LONG>(rect.bottom + destRow, height) };
+    const D3D12_RECT sr{ rect.left + destCol, rect.top + destRow, std::min<LONG>(rect.right + destCol, width), std::min<LONG>(rect.bottom + destRow, height) };
     FrameResources& f = Frame();
     if (sr.right <= sr.left || sr.bottom <= sr.top || f.descriptorsUsed >= kDescriptorsPerFrame)
+    {
+        // [pes2009] REGPU_TRACE_COLUMN_TILES: a copy that reaches no texel of the image.
+        if (g_sw_REGPU_TRACE_COLUMN_TILES && ColumnTraceBudget(kColumnDropped))
+            Log("column: blit to %08X dropped: image rect %ld,%ld-%ld,%ld of %ux%u, descriptors %u of %u", base, sr.left, sr.top, sr.right, sr.bottom, width,
+                height, unsigned(f.descriptorsUsed), unsigned(kDescriptorsPerFrame));
         return;
+    }
 
     const UINT slot = f.descriptorBase + f.descriptorsUsed++;
     D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
@@ -6972,10 +7296,22 @@ void BlitResolve(bool depth, uint32_t base, uint32_t width, uint32_t height, DXG
     C().list->SetGraphicsRootSignature(g_r.blitRootSignature.Get());
     C().list->SetPipelineState(pso);
     C().list->SetGraphicsRootDescriptorTable(0, Gpu(g_r.srvHeap.Get(), slot, g_r.srvStride));
-    const uint32_t blitConstants[7] = { std::bit_cast<uint32_t>(scale), uint32_t(swapRB), uint32_t(destRange != nullptr),
+    // [edgefill] D3D9 pixel centres (PA_SU_VTX_CNTL bit 0 clear) move a full-screen quad half a guest pixel right and down. At
+    // the guest's size it still covers every pixel centre; scaled, the first host column and row stay undrawn and keep what the
+    // EDRAM held before. A blur chain then spreads that garbage: a bright strip along the top and left edge (PES 2009, bloom and
+    // depth of field at 1080p). So the first column and row that are surely covered are stretched over the ones before them, as
+    // Xenia does (resolve_resolution_scale_fill_half_pixel_offset). REGPU_NO_RESOLVE_EDGE_FILL=1: off (live).
+    static LiveSwitch noEdgeFill("REGPU_NO_RESOLVE_EDGE_FILL");
+    uint32_t edge = 0;
+    if (!noEdgeFill && !(gpureg::Get(0x2302 /* PA_SU_VTX_CNTL */) & 1))
+    {
+        const auto undrawn = [](double s) { return s > 1.0 ? uint32_t(std::ceil(s * 0.5 - 0.5 - 1e-6)) : 0u; };
+        edge = (rect.left == 0 ? undrawn(ScaleX()) : 0u) | (rect.top == 0 ? undrawn(ScaleY()) << 8 : 0u);
+    }
+    const uint32_t blitConstants[8] = { std::bit_cast<uint32_t>(scale), uint32_t(swapRB), uint32_t(destRange != nullptr),
         std::bit_cast<uint32_t>(destRange ? destRange[0] : 0.0f), std::bit_cast<uint32_t>(destRange ? destRange[1] : 0.0f), uint32_t(toGamma),
-        uint32_t(HostY(destRow)) };
-    C().list->SetGraphicsRoot32BitConstants(1, 7, blitConstants, 0);
+        uint32_t(HostY(destRow)) | uint32_t(HostX(destCol)) << 16, edge };
+    SetBlitConstants(blitConstants, 8);
     // Width and height stay in game pixels (the size the title knows); the texture and the
     // rectangle are scaled.
     const D3D12_VIEWPORT vp{ 0, 0, float(hostWidth), float(hostHeight), 0, 1 };
@@ -7034,7 +7370,7 @@ void BlitResolve(bool depth, uint32_t base, uint32_t width, uint32_t height, DXG
             C().list->SetPipelineState(g_r.depthPackBlit.Get());
             C().list->SetGraphicsRootDescriptorTable(0, Gpu(g_r.srvHeap.Get(), pslot, g_r.srvStride));
             const uint32_t packConstants[5] = { 0, uint32_t((gpureg::Get(RB_DEPTH_INFO) >> 16) & 1), 0, 0, 0 };
-            C().list->SetGraphicsRoot32BitConstants(1, 5, packConstants, 0);
+            SetBlitConstants(packConstants, 5);
             C().list->DrawInstanced(3, 1, 0, 0);
             std::swap(pb.Transition.StateBefore, pb.Transition.StateAfter);
             C().list->ResourceBarrier(1, &pb);
@@ -7208,6 +7544,53 @@ void BeginTemporalFrame()
 }
 
 void UpscaleResolved(uint32_t base);
+// [scenetiles] Upscale::pendingScene came from the last tile of a scene resolved in MSAA tiles.
+static bool g_sceneFromTiles = false;
+// [smallscene] (FIFA 07, 22 Dec 2026) A title can draw its 3D scene a little smaller than the screen and stretch it in the
+// post-processing (FIFA 07: 1192x672 in the top left of a 1280x720 image). Such a scene never covered the screen, so no
+// temporal upscaler and no neural rendering ever ran. A colour copy of at least 90 % of the screen's width and height, from
+// a surface without MSAA, into a full-size image the upscalers can take counts as the scene; the whole image goes to the
+// upscaler (positions, motion and jitter are the full image's, so the smaller view needs nothing else). The step starts
+// at the first draw into another surface that samples it: the post-processing may draw at full width.
+// REGPU_NO_SMALL_SCENE=1 (live): off, as before.
+static bool g_sceneSmall = false;
+static uint32_t g_sceneSmallSurface = 0; // RB_SURFACE_INFO of that scene
+static LiveSwitch g_noSmallScene("REGPU_NO_SMALL_SCENE");
+bool SmallSceneRect(const D3D12_RECT& r)
+{
+    return !g_noSmallScene && r.left == 0 && r.top == 0 && r.right < LONG(kWidth) && r.bottom < LONG(kHeight) &&
+        r.right * 10 >= LONG(kWidth) * 9 && r.bottom * 10 >= LONG(kHeight) * 9 && ((gpureg::Get(0x2000 /* RB_SURFACE_INFO */) >> 16) & 3) == 0;
+}
+// [tilemotion] (FIFA 08, 23 Dec 2026) A scene drawn in side-by-side MSAA EDRAM tiles ([scenetiles]; 2x MSAA 720p: two 640-wide
+// tiles) has draws narrower than the screen. They got no jitter and no motion vectors, and the tiles' depth was not kept, so
+// DLSS / FSR had nothing to add up over the frames (stair steps as with upscaling off, thin lines broken) and no motion on
+// moving objects. Every tile's draws use the whole screen's viewport (the tile is only a scissor / window offset), so they
+// are the full image's draws. REGPU_NO_TILE_MOTION=1 (live): off, as before.
+static LiveSwitch g_noTileMotion("REGPU_NO_TILE_MOTION");
+bool SceneTileSurface(uint32_t surface)
+{
+    return !g_noTileMotion && ((surface >> 16) & 3) != 0 && (surface & 0x3FFF) < kWidth;
+}
+bool SceneTilePass(uint32_t surface)
+{
+    if (!SceneTileSurface(surface) || (gpureg::Get(0x2206 /* PA_CL_VTE_CNTL */) & 5) != 5) // x and y scale in use
+        return false;
+    auto reg = [](uint32_t i) {
+        const uint32_t v = gpureg::Get(i);
+        float f;
+        memcpy(&f, &v, sizeof(f));
+        return std::fabs(f) * 2.0f;
+    };
+    return std::fabs(reg(0x210F /* PA_CL_VPORT_XSCALE */) - float(kWidth)) < 2.0f && std::fabs(reg(0x2111 /* PA_CL_VPORT_YSCALE */) - float(kHeight)) < 2.0f;
+}
+// The scene's own draws (motion vectors and jitter): as wide as the screen, or such a smaller scene, or its MSAA tiles.
+bool ScenePass()
+{
+    const uint32_t surface = gpureg::Get(0x2000 /* RB_SURFACE_INFO */), pitch = surface & 0x3FFF;
+    if (SceneTilePass(surface))
+        return true;
+    return pitch == kWidth || (!g_noSmallScene && pitch < kWidth && pitch * 10 >= kWidth * 9 && ((surface >> 16) & 3) == 0);
+}
 
 // [nascar] FSR 3 writes alpha = 1 into every output pixel (its accumulate / RCAS passes store float4(rgb, 1)), but
 // NASCAR 09's post-processing reads the scene's alpha (the same reason DLSS 5 NR smeared before
@@ -7320,6 +7703,123 @@ void NrHdrPass(ID3D12PipelineState* pso, ID3D12Resource* src, ID3D12Resource* ds
     g_drawState.Invalidate(); // the compute pipeline replaced the draw's
 }
 
+void SplitMainListAsync(bool submit);
+void WaitForQueueIdle();
+
+// [nrlate] (FIFA 08, 23 Dec 2026) NR on the picture the player sees instead of the scene before the title's own colour
+// grading (Host::neuralAfterDraw). EvaluateTemporal keeps the frame's inputs; the title's draw arms it; the next draw or
+// resolve runs it on the EDRAM colour surface that draw went into, so the HUD comes after it.
+struct NrLateState
+{
+    RegpuNrFrame frame{};             // the inputs of this frame's upscale (size, depth and motion scales, reset)
+    uint64_t sceneFrame = ~0ull;      // the frame they belong to
+    uint64_t earlyFrame = ~0ull;      // NR already ran in that frame, after the upscaler
+    uint64_t seenFrame = 0;           // the last frame with the title's draw (0: none yet)
+    bool pending = false;
+    uint32_t base = 0;                // RB_COLOR_INFO's base of that draw
+} g_nrLate;
+static LiveSwitch g_noNrLate("REGPU_NO_NR_LATE");
+bool NrLateExpected()
+{
+    return !g_noNrLate && regpu::GetHost().neuralAfterDraw && g_nrLate.seenFrame && g_nrLate.seenFrame + 1 >= g_r.frame;
+}
+void NrLateRun()
+{
+    g_nrLate.pending = false;
+    static LiveSwitch noNr("REGPU_NO_NR");
+    if (noNr || !C().color || (C().colorBase & 0xFFF) != g_nrLate.base || g_msaa > 1 || !NrPluginReady(g_r.device, RenderQueue()))
+        return;
+    RegpuNrFrame nf = g_nrLate.frame;
+    static ComPtr<ID3D12Resource> in, out; // in: COPY_DEST between frames, out: UNORDERED_ACCESS
+    D3D12_RESOURCE_DESC td = C().color->GetDesc();
+    if (td.Width < nf.width || td.Height < nf.height)
+        return;
+    td.Width = nf.width;
+    td.Height = nf.height;
+    td.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    if (!in || !out || in->GetDesc().Width != td.Width || in->GetDesc().Height != td.Height)
+    {
+        RetireTexture(std::move(in));
+        RetireTexture(std::move(out));
+        in = CreateTexture(td, D3D12_RESOURCE_STATE_COPY_DEST, "nr late in");
+        out = CreateTexture(td, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "nr late out");
+        if (!in || !out)
+            return;
+    }
+    auto barrier = [](ID3D12Resource* r, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to) {
+        D3D12_RESOURCE_BARRIER b{};
+        b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b.Transition.pResource = r;
+        b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        b.Transition.StateBefore = from;
+        b.Transition.StateAfter = to;
+        C().list->ResourceBarrier(1, &b);
+    };
+    auto copy = [&](ID3D12Resource* dst, ID3D12Resource* src) {
+        D3D12_TEXTURE_COPY_LOCATION d{}, s{};
+        d.pResource = dst;
+        s.pResource = src;
+        d.Type = s.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        const D3D12_BOX box{ 0, 0, 0, nf.width, nf.height, 1 };
+        C().list->Real()->CopyTextureRegion(&d, 0, 0, 0, &s, &box);
+    };
+    const D3D12_RESOURCE_STATES read = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    TransitionColor(D3D12_RESOURCE_STATE_COPY_SOURCE);
+    copy(in.Get(), C().color.Get());
+    barrier(in.Get(), D3D12_RESOURCE_STATE_COPY_DEST, read);
+    barrier(g_upscale.depth.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    barrier(g_upscale.motion.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    nf.list = C().list->Real();
+    nf.color = in.Get();
+    nf.output = out.Get();
+    nf.depth = g_upscale.depth.Get();
+    nf.motion = g_upscale.motion.Get();
+    nf.hdr = false; // display-referred by now
+    const bool ok = NrPluginEvaluate(nf);
+    if (ok)
+    {
+        KeepSceneAlphaAfterFsr(in.Get(), nf.width, nf.height, out.Get(), nf.width, nf.height, td.Format);
+        barrier(out.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        TransitionColor(D3D12_RESOURCE_STATE_COPY_DEST);
+        // [nrpair] REGPU_NR_PAIR="ax,ay,bx,by" (fractions of the picture): for pictures of the very same frame with and without NR. The upper half of the
+        // screen shows a quarter of the picture from (ax, ay) with NR (left) and without (right), the lower half another one from (bx, by).
+        static const char* const pairAt = getenv("REGPU_NR_PAIR");
+        if (pairAt)
+        {
+            float at[4]{ 0.125f, 0.0f, 0.375f, 0.0f };
+            sscanf(pairAt, "%f,%f,%f,%f", &at[0], &at[1], &at[2], &at[3]);
+            const uint32_t w = nf.width / 2, h = nf.height / 2;
+            barrier(in.Get(), read, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            for (int row = 0; row < 2; row++)
+                for (int side = 0; side < 2; side++)
+                {
+                    const uint32_t x = std::min(uint32_t(at[row * 2] * nf.width), w), y = std::min(uint32_t(at[row * 2 + 1] * nf.height), h);
+                    D3D12_TEXTURE_COPY_LOCATION d{}, s{};
+                    d.pResource = C().color.Get();
+                    s.pResource = side ? in.Get() : out.Get();
+                    d.Type = s.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                    const D3D12_BOX box{ x, y, 0, x + w, y + h, 1 };
+                    C().list->Real()->CopyTextureRegion(&d, side * w, row * h, 0, &s, &box);
+                }
+            barrier(in.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, read);
+        }
+        else
+            copy(C().color.Get(), out.Get());
+        barrier(out.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        LOG_ONCE("nr: runs after the title's colour grading (surface %03X, %ux%u; REGPU_NO_NR_LATE=1: on the scene)", g_nrLate.base, nf.width, nf.height);
+    }
+    TransitionColor(D3D12_RESOURCE_STATE_RENDER_TARGET);
+    barrier(in.Get(), read, D3D12_RESOURCE_STATE_COPY_DEST);
+    barrier(g_upscale.motion.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    barrier(g_upscale.depth.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    ID3D12DescriptorHeap* heaps[] = { g_r.srvHeap.Get(), g_r.samplerHeap.Get() };
+    C().list->SetDescriptorHeaps(g_r.samplerHeap ? 2 : 1, heaps);
+    C().list->SetGraphicsRootSignature(g_r.rootSignature.Get());
+    C().list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    g_drawState.Invalidate();
+    SelectSurfaces(true);
+}
+
 bool EvaluateTemporal(uint32_t base, bool dlss)
 {
     if (dlss && !DlssInit(g_r.device))
@@ -7421,13 +7921,16 @@ bool EvaluateTemporal(uint32_t base, bool dlss)
     barrier(g_upscale.reactive.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     barrier(in.output, read, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     // NGX records into the real command list (after everything recorded so far).
-    const bool ok = dlss ? DlssEvaluate(C().list->Real(), setup, in)
+    static LiveSwitch noEval("REGPU_NO_TEMPORAL_EVAL"); // debug: the jittered frame as drawn (is it the scene or the upscaler?)
+    const bool ok = noEval ? false : dlss ? DlssEvaluate(C().list->Real(), setup, in)
                          : GetSettings().upscaler == Settings::Upscaler::Fsr4 ? Fsr4Evaluate(g_r.device, C().list->Real(), setup, in, GetSettings().sharpness)
                                                                              : Fsr3Evaluate(g_r.device, C().list->Real(), setup, in, GetSettings().sharpness);
     if (ok && !dlss) // [nascar] FSR overwrote the scene alpha the game reads (see KeepSceneAlphaAfterFsr)
         KeepSceneAlphaAfterFsr(color.Get(), inWidth, inHeight, in.output, outWidth, outHeight, format);
     if (ok)
         g_tstat.evaluated++;
+    if (ok && !dlss) // [fsralpha] FSR overwrote the scene alpha the game may read
+        KeepSceneAlphaAfterFsr(color.Get(), inWidth, inHeight, in.output, outWidth, outHeight, format);
     g_upscale.viewValid = ok; // (REGPU_VIEW_MOTION / _DEPTH / _REACTIVE show them at the end of the frame)
     g_upscale.viewWidth = inWidth;
     g_upscale.viewHeight = inHeight;
@@ -7510,8 +8013,31 @@ bool EvaluateTemporal(uint32_t base, bool dlss)
     // [mk9] Neural rendering (regpu-nr.dll) on the upscaled scene, with this frame's depth and motion; into a
     // texture of its own, copied back over the scene image.
     bool nrRan = false;
-    if (ok && GetSettings().neural && NrPluginReady(g_r.device, RenderQueue()))
+    static LiveSwitch noNr("REGPU_NO_NR"); // 1: the same frame without the neural pass (live A/B pictures)
+    if (ok && GetSettings().neural && regpu::GetHost().neuralAfterDraw) // [nrlate]
     {
+        RegpuNrFrame& nf = g_nrLate.frame;
+        nf = RegpuNrFrame{};
+        nf.version = REGPU_NR_PLUGIN_VERSION;
+        nf.width = outWidth;
+        nf.height = outHeight;
+        nf.renderWidth = inWidth;
+        nf.renderHeight = inHeight;
+        nf.motionScaleX = in.motionScaleX;
+        nf.motionScaleY = in.motionScaleY;
+        nf.jitterX = in.jitterX;
+        nf.jitterY = in.jitterY;
+        nf.depthInverted = setup.depthInverted;
+        nf.reset = in.reset;
+        nf.frameTimeMs = in.frameTimeMs;
+        nf.strength = GetSettings().neuralStrength;
+        g_nrLate.sceneFrame = g_r.frame;
+    }
+    const bool nrLate = ok && GetSettings().neural && !noNr && NrLateExpected();
+    nrRan = nrLate; // (the label)
+    if (ok && GetSettings().neural && !noNr && !nrLate && NrPluginReady(g_r.device, RenderQueue()))
+    {
+        g_nrLate.earlyFrame = g_r.frame;
         static ComPtr<ID3D12Resource> nrOut;
         ID3D12Resource* scene = dest.resource.Get();
         const D3D12_RESOURCE_DESC sd = scene->GetDesc();
@@ -7589,116 +8115,33 @@ bool EvaluateTemporal(uint32_t base, bool dlss)
             if (NrPluginEvaluate(nf))
             {
                 nrRan = true;
-                // [nrhdr] [nascarnews] Back from display space first (decoded into nrIn): NASCAR's alpha / split pass below
-                // then works on the float result (its right half is the float scene as it was), and nrIn replaces the scene.
-                ID3D12Resource* nrResult = nrOut.Get();
+                // [fsralpha] NR writes its own alpha too (FIFA 08: brighter, washed-out picture with NR): the scene's back.
+                static LiveSwitch noNrAlpha("REGPU_NO_NR_ALPHA"); // 1: NR's alpha as it is (A/B)
+                if (!noNrAlpha)
+                    KeepSceneAlphaAfterFsr(nf.color, nf.width, nf.height, nrOut.Get(), nf.width, nf.height, sd.Format);
                 if (nrEncoded)
                 {
+                    // [nrhdr] back from display space into the float scene (decoded into nrIn, then copied)
                     barrier(nrOut.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, read);
                     barrier(nrIn.Get(), read, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
                     NrHdrPass(g_upscale.nrDecode.Get(), nrOut.Get(), nrIn.Get(), sd, nrHdrScale);
-                    nrResult = nrIn.Get();
-                }
-                // [nascar] Which image DLSS 5 ran on (once per image): it must be the colour scene (the 4x tile pass's
-                // resolve, see "upscale: scene ends"), not the motion-blur velocity buffer it got before.
-                {
-                    static std::set<uint32_t> nrBases;
-                    if (nrBases.size() < 8 && nrBases.insert(base).second)
-                        Log("nr: [nascar] DLSS 5 on the scene image %08X (%llux%u, rendered %ux%u)", base, (unsigned long long)sd.Width, sd.Height,
-                            inWidth, inHeight);
-                }
-                // [nascar] REGPU_NR_SPLIT=1 (live, also tools/regpuctl.py "switch REGPU_NR_SPLIT 1"): DLSS 5 on the left
-                // half, the picture without it on the right half, a white line between them.
-                static LiveSwitch nrSplit("REGPU_NR_SPLIT");
-                const bool split = nrSplit;
-                {
-                    static int lastSplit = -1;
-                    if (lastSplit != int(split))
-                    {
-                        lastSplit = int(split);
-                        Log("nr: [nascar] REGPU_NR_SPLIT %s", split ? "on: left half DLSS 5 NR, right half without it" : "off: DLSS 5 NR on the whole picture");
-                    }
-                }
-                // [nascar] The scene's alpha is the game's, not DLSS 5's: NASCAR 09's post-processing may read it (the
-                // runtime writes its own). Copied into the result before it replaces the scene; RGB stays DLSS 5's.
-                // REGPU_NR_KEEP_ALPHA=0: the result as it is (as mk9-pc).
-                static const bool keepAlpha = [] {
-                    const char* e = getenv("REGPU_NR_KEEP_ALPHA");
-                    return !e || atoi(e) != 0;
-                }();
-                static ComPtr<ID3D12PipelineState> alphaCopy;
-                static bool alphaTried = false;
-                if ((keepAlpha || split) && !alphaTried)
-                {
-                    alphaTried = true;
-                    // size: xy the picture, z the split column (0: none, REGPU_NR_SPLIT), w 1 = the scene's alpha under
-                    // DLSS 5's RGB (REGPU_NR_KEEP_ALPHA). Right of the split: the scene as it was (alpha too).
-                    static const char kSource[] =
-                        "cbuffer C : register(b0) { uint4 size; };\n"
-                        "Texture2D<float4> s : register(t0);\n"
-                        "RWTexture2D<float4> o : register(u0);\n"
-                        "[numthreads(8, 8, 1)] void main(uint2 id : SV_DispatchThreadID)\n"
-                        "{\n"
-                        "    if (id.x >= size.x || id.y >= size.y) return;\n"
-                        "    const float4 scene = s[id];\n"
-                        "    if (size.z != 0 && id.x + 2 >= size.z && id.x < size.z + 2) { o[id] = float4(1, 1, 1, scene.a); return; }\n"
-                        "    if (size.z != 0 && id.x >= size.z) { o[id] = scene; return; }\n"
-                        "    const float4 nr = o[id];\n"
-                        "    o[id] = float4(nr.rgb, size.w != 0 ? scene.a : nr.a);\n"
-                        "}\n";
-                    ComPtr<ID3DBlob> code, error;
-                    D3D12_COMPUTE_PIPELINE_STATE_DESC pd{};
-                    pd.pRootSignature = g_upscale.root.Get();
-                    if (SUCCEEDED(D3DCompile(kSource, sizeof(kSource) - 1, nullptr, nullptr, nullptr, "main", "cs_5_0", 0, 0, &code, &error)))
-                    {
-                        pd.CS = { code->GetBufferPointer(), code->GetBufferSize() };
-                        if (FAILED(g_r.device->CreateComputePipelineState(&pd, IID_PPV_ARGS(&alphaCopy))))
-                            alphaCopy.Reset();
-                    }
-                    Log("nr: [nascar] scene alpha kept %s", !keepAlpha ? "- no (REGPU_NR_KEEP_ALPHA=0)"
-                            : alphaCopy.Get() ? "(REGPU_NR_KEEP_ALPHA=0: off)" : "- failed, DLSS 5's alpha is used");
-                }
-                FrameResources& af = Frame();
-                if ((keepAlpha || split) && alphaCopy.Get() && af.descriptorsUsed + 2 <= kDescriptorsPerFrame)
-                {
-                    const UINT slots = af.descriptorBase + af.descriptorsUsed;
-                    af.descriptorsUsed += 2;
-                    D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
-                    srv.Format = format; // (typed: the scene texture may be typeless)
-                    srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-                    srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-                    srv.Texture2D.MipLevels = 1;
-                    g_r.device->CreateShaderResourceView(scene, &srv, Cpu(g_r.srvHeap.Get(), slots, g_r.srvStride));
-                    D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
-                    uav.Format = format;
-                    uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
-                    g_r.device->CreateUnorderedAccessView(nrResult, nullptr, &uav, Cpu(g_r.srvHeap.Get(), slots + 1, g_r.srvStride));
-                    ID3D12GraphicsCommandList* real = C().list->Real();
-                    D3D12_RESOURCE_BARRIER ub{};
-                    ub.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-                    ub.UAV.pResource = nrResult; // [nascarnews] (nrIn when the scene was mapped for NR)
-                    real->ResourceBarrier(1, &ub);
-                    ID3D12DescriptorHeap* aheaps[] = { g_r.srvHeap.Get(), g_r.samplerHeap.Get() };
-                    real->SetDescriptorHeaps(g_r.samplerHeap ? 2 : 1, aheaps);
-                    real->SetComputeRootSignature(g_upscale.root.Get());
-                    const uint32_t c[4] = { uint32_t(sd.Width), sd.Height, split ? uint32_t(sd.Width) / 2 : 0u, keepAlpha ? 1u : 0u };
-                    real->SetComputeRoot32BitConstants(0, 4, c, 0);
-                    real->SetPipelineState(alphaCopy.Get());
-                    real->SetComputeRootDescriptorTable(1, Gpu(g_r.srvHeap.Get(), slots, g_r.srvStride));
-                    real->SetComputeRootDescriptorTable(2, Gpu(g_r.srvHeap.Get(), slots + 1, g_r.srvStride));
-                    real->Dispatch((uint32_t(sd.Width) + 7) / 8, (sd.Height + 7) / 8, 1);
-                    real->ResourceBarrier(1, &ub);
-                    g_drawState.Invalidate();
-                }
-                barrier(nrResult, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE); // [nascarnews] nrResult
-                barrier(scene, read, D3D12_RESOURCE_STATE_COPY_DEST);
-                C().list->Real()->CopyResource(scene, nrResult);
-                barrier(scene, D3D12_RESOURCE_STATE_COPY_DEST, read);
-                barrier(nrResult, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-                if (nrEncoded) // [nrhdr] nrOut was read by the decode
+                    barrier(nrIn.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                    barrier(scene, read, D3D12_RESOURCE_STATE_COPY_DEST);
+                    C().list->Real()->CopyResource(scene, nrIn.Get());
+                    barrier(scene, D3D12_RESOURCE_STATE_COPY_DEST, read);
+                    barrier(nrIn.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
                     barrier(nrOut.Get(), read, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                }
+                else
+                {
+                    barrier(nrOut.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                    barrier(scene, read, D3D12_RESOURCE_STATE_COPY_DEST);
+                    C().list->Real()->CopyResource(scene, nrOut.Get());
+                    barrier(scene, D3D12_RESOURCE_STATE_COPY_DEST, read);
+                    barrier(nrOut.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                }
             }
-            else if (nrEncoded) // [nrhdr] NR did not run: nrIn back to its resting state
+            else if (nrEncoded)
                 barrier(nrIn.Get(), read, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         }
     }
@@ -8221,7 +8664,9 @@ void RescaleSceneDepth(float sceneScale)
         static const char kSource[] = R"(
 Texture2D<float> srcDepth : register(t0);
 Texture2D<uint2> srcStencil : register(t1);
-cbuffer Blit : register(b0) { float scale; uint bit; };
+cbuffer Blit : register(b0) { uint4 raw0; uint4 raw1; uint salt; }; // [blitsalt]
+static const float scale = asfloat(raw0.x ^ salt);
+static const uint bit = raw0.y ^ salt;
 float4 vs(uint id : SV_VertexID) : SV_Position
 {
     float2 uv = float2((id << 1) & 2, id & 2);
@@ -8332,7 +8777,7 @@ void psStencil(float4 pos : SV_Position)
     C().list->RSSetViewports(1, &vp);
     C().list->RSSetScissorRects(1, &sc);
     uint32_t constants[6] = { std::bit_cast<uint32_t>(sceneScale), 0, 0, 0, 0, 0 };
-    C().list->SetGraphicsRoot32BitConstants(1, 6, constants, 0);
+    SetBlitConstants(constants, 6);
     C().list->SetPipelineState(depthPso.Get());
     C().list->OMSetStencilRef(0);
     C().list->DrawInstanced(3, 1, 0, 0);
@@ -8340,7 +8785,7 @@ void psStencil(float4 pos : SV_Position)
     for (uint32_t bit = 0; bit < 8; bit++)
     {
         constants[1] = bit;
-        C().list->SetGraphicsRoot32BitConstants(1, 6, constants, 0);
+        SetBlitConstants(constants, 6);
         C().list->SetPipelineState(stencilPso[bit].Get());
         C().list->DrawInstanced(3, 1, 0, 0);
     }
@@ -8375,7 +8820,7 @@ void UpscaleScene(uint32_t base)
 }
 
 // Copies the render target resolved to `base` into guest memory, tiled, for the title to read.
-void WriteResolveToGuest(uint32_t base, uint32_t width, uint32_t height, uint32_t info);
+void WriteResolveToGuest(uint32_t base, uint32_t width, uint32_t height, uint32_t info, bool point);
 void QueueDeferredWriteback(uint32_t base, uint32_t width, uint32_t height, uint32_t info, bool depth, const D3D12_RECT& rect,
     const regpu::Writeback& request);
 
@@ -8485,7 +8930,14 @@ void Resolve()
     D3D12_RECT rect{ std::clamp<LONG>(LONG(std::lround(x0)), tile.left, tile.right), std::clamp<LONG>(LONG(std::lround(y0)), tile.top, tile.bottom),
         std::clamp<LONG>(LONG(std::lround(x1)), tile.left, tile.right), std::clamp<LONG>(LONG(std::lround(y1)), tile.top, tile.bottom) };
     if (rect.right <= rect.left || rect.bottom <= rect.top)
+    {
+        // [pes2009] REGPU_TRACE_COLUMN_TILES: a resolve for another tile (expected in a tile pass) or a lost one.
+        if (g_sw_REGPU_TRACE_COLUMN_TILES && ColumnTraceSurface(gpureg::Get(RB_SURFACE_INFO)) && ColumnTraceBudget(kColumnDropped))
+            Log("column: resolve to %08X control %08X dropped: rect %g,%g-%g,%g outside the tile %ld,%ld-%ld,%ld (window offset %08X scissor %08X %08X mode cntl %08X surface %08X)",
+                gpureg::Get(RB_COPY_DEST_BASE), control, x0, y0, x1, y1, tile.left, tile.top, tile.right, tile.bottom, gpureg::Get(PA_SC_WINDOW_OFFSET),
+                gpureg::Get(PA_SC_WINDOW_SCISSOR_TL), gpureg::Get(PA_SC_WINDOW_SCISSOR_BR), gpureg::Get(PA_SU_SC_MODE_CNTL), gpureg::Get(RB_SURFACE_INFO));
         return;
+    }
     // [nascar] A full-width tile resolve that ends above the pass bottom: the next tile starts where it ends. The last
     // tile's (reaching the bottom) ends the tile pass. (DrawImpl, REGPU_NO_TILE_RESET_SHIFT.)
     if (rect.left <= 0 && rect.right >= LONG(PassWidth()))
@@ -8575,9 +9027,29 @@ void Resolve()
         const uint32_t tileBpp = noTileBpp ? 4 : guestBpp;
         // (Read as WindowScissor reads it: PA_SC_WINDOW_OFFSET x, 15 bits signed.)
         const int32_t windowX = int32_t(gpureg::Get(PA_SC_WINDOW_OFFSET) << 17) >> 17;
-        const bool columnTile = !noColumnTiles && !placedInImage && windowX < 0 && rect.left == LONG(-windowX) && (rect.left & 31) == 0 &&
+        bool columnTile = !noColumnTiles && !placedInImage && windowX < 0 && rect.left == LONG(-windowX) && (rect.left & 31) == 0 &&
             uint32_t(rect.left) < pitch;
-        const uint32_t columnBytes = columnTile ? TextureTiledOffset(uint32_t(rect.left), 0, (pitch + 31) & ~31u, uint32_t(std::countr_zero(tileBpp))) : 0;
+        uint32_t columnBytes = columnTile ? TextureTiledOffset(uint32_t(rect.left), 0, (pitch + 31) & ~31u, uint32_t(std::countr_zero(tileBpp))) : 0;
+        // [pes2009] REGPU_COLUMN_TILE_BY_DEST=1: a column tile found by its destination instead of the window offset.
+        // A copy whose rectangle starts rect.left texels in (32-aligned, inside the pitch) and whose destination is
+        // the tiled offset of (rect.left, 0) past an image of the same width and bytes per texel resolved this frame
+        // or the last is that image's right column, whatever the window offset reads at the copy (PES 2009's
+        // 2-tile 2x MSAA menu layer: 1EF98000 for 0-640, 1EFAC000 = +0x14000 for 640-1280; only the left half
+        // showed). Opt-in until tested on the other column-tiled titles (DOA4).
+        static LiveSwitch columnByDest("REGPU_COLUMN_TILE_BY_DEST");
+        bool columnFromDest = false;
+        if (columnByDest && !columnTile && !noColumnTiles && !placedInImage && rect.left > 0 && (rect.left & 31) == 0 && uint32_t(rect.left) < pitch)
+        {
+            const uint32_t bytes = TextureTiledOffset(uint32_t(rect.left), 0, (pitch + 31) & ~31u, uint32_t(std::countr_zero(tileBpp)));
+            const uint32_t leftBase = (destBase - bytes - uint32_t(rect.top) * pitch * tileBpp) & 0x1FFFFFFF;
+            const uint32_t imageWidth = std::clamp<uint32_t>(pitch, 1, std::max<uint32_t>(kWidth, BigPassSize()));
+            if (auto it = g_r.resolved.find(leftBase); it != g_r.resolved.end() && it->second.resource && it->second.width == imageWidth &&
+                it->second.guestBpp == guestBpp && it->second.frame != ~0ull && it->second.frame + 1 >= g_r.frame)
+            {
+                columnTile = columnFromDest = true;
+                columnBytes = bytes;
+            }
+        }
         const uint32_t rowBase = (destBase - columnBytes) & 0x1FFFFFFF;
         // [nascar] Tile resolves whose EDRAM rows do not start at the window origin. The hardware writes
         // EDRAM row E (= our row + the vertex window offset y) to RB_COPY_DEST_BASE + offset(E) (Xenia's
@@ -8603,7 +9075,18 @@ void Resolve()
                     pitchReg, info, rect.left, rect.top, rect.right, rect.bottom, tileWy, base,
                     (rowBase - uint32_t(rect.top) * tileRowBytes) & 0x1FFFFFFF, destByWy ? " (by wy)" : "");
         }
-        const uint32_t width = std::clamp<uint32_t>(pitch, 1, std::max<uint32_t>(kWidth, BigPassSize()));
+        // [nobk-wideatlas] REGPU_WIDE_ATLAS=1: an image declared wider than the screen keeps its width (up to 2048), and a copy that starts inside it
+        // at a column lands there. UCL 06-07's spectators are one 2048x2048 k_4_4_4_4 atlas: the small ones are copied to its left half, the large ones
+        // (the near stands) to base + 0x10000, which is texel (1024, 0) of a tiled 16-bit image 2048 wide. Cut to 1280 columns and taken for
+        // "16 rows down" (a band, below), the large ones were written over the small ones and the near stands stayed empty. Opt-in per port.
+        static LiveSwitch wideAtlas("REGPU_WIDE_ATLAS");
+        // [wideshadow] REGPU_WIDE_SHADOW_ATLAS=1: the same for depth, up to 4096 wide. NFS Undercover's sun shadows are three 1024x1024 cascades side by
+        // side in one 3072x1024 image, copied to base, base + 0x20000 and base + 0x40000. Only the first landed in the image its shaders read (cut to 1280
+        // columns): past some 15 m nothing cast a shadow, and a shadow broke off where the second cascade starts. Opt-in per port.
+        static LiveSwitch wideShadow("REGPU_WIDE_SHADOW_ATLAS");
+        const uint32_t widest = depth ? (wideShadow ? 4096u : 0u) : wideAtlas ? 2048u : 0u;
+        const bool wideImage = pitch > kWidth && pitch <= widest;
+        const uint32_t width = std::clamp<uint32_t>(pitch, 1, std::max<uint32_t>(wideImage ? widest : kWidth, BigPassSize()));
         // Taller than the screen is possible: a 1024x1024 target drawn as tall passes is resolved
         // 720 rows at a time and sampled as 1024 rows. The texture keeps all its rows (clamped to
         // kHeight it was stretched 1.4x vertically when sampled).
@@ -8630,7 +9113,9 @@ void Resolve()
         static LiveSwitch no1010102("REGPU_NO_1010102_AS_8888");
         const int bias = int32_t(info << 10) >> 26; // bits 16-21, signed
         const DXGI_FORMAT format = depth ? DXGI_FORMAT_R32_FLOAT
-            : destFormat == 6 || (destFormat == 7 && bias == 0 && !no1010102) ? DXGI_FORMAT_R8G8B8A8_UNORM : DXGI_FORMAT_R16G16B16A16_FLOAT;
+            : destFormat == 6 || (destFormat == 7 && bias == 0 && !no1010102) ||
+                    (destFormat == 15 && bias == 0 && wideAtlas) // [nobk-wideatlas] a k_4_4_4_4 atlas of that size as half float is 700 MB with its mips at 4K
+                ? DXGI_FORMAT_R8G8B8A8_UNORM : DXGI_FORMAT_R16G16B16A16_FLOAT;
         // Bit 24 (copy swap): the destination stores red and blue exchanged; the
         // fetch swizzle swaps them back when the title samples it.
         const bool swapRB = !depth && ((info >> 24) & 1);
@@ -8642,10 +9127,37 @@ void Resolve()
         // copied there: the layout came out empty, and the car had no paint job. The band is blitted into
         // the image at its row (BlitResolve's destRow). REGPU_NO_RESOLVE_BANDS=1: as before (A/B).
         static LiveSwitch noBands("REGPU_NO_RESOLVE_BANDS");
-        LONG destRow = 0;
+        LONG destRow = 0, destCol = 0;
+        bool placedByColumn = false;
+        if (wideImage && !placedInImage && !columnTile && rect.left == 0 && rect.top == 0 && rect.right > 0 && rect.bottom > 0)
+        {
+            const uint32_t pitch32 = (pitch + 31) & ~31u, log2Bytes = uint32_t(std::countr_zero(guestBpp)), tileRow = pitch32 * 32 * guestBpp;
+            for (const auto& [imageBase, image] : g_r.resolved)
+            {
+                if (!image.resource || imageBase >= destBase || image.width != width || image.format != format || image.guestBpp != guestBpp || image.frame == ~0ull)
+                    continue;
+                const uint32_t offset = destBase - imageBase, y = offset / tileRow * 32;
+                if (y + uint32_t(rect.bottom) > image.height)
+                    continue;
+                for (uint32_t x = 0; x + uint32_t(rect.right) <= pitch32 && !placedByColumn; x += 32)
+                    if (TextureTiledOffset(x, y, pitch32, log2Bytes) == offset)
+                    {
+                        placedByColumn = true;
+                        destCol = LONG(x);
+                        destRow = LONG(y);
+                    }
+                if (!placedByColumn)
+                    continue;
+                if (RendererTracing())
+                    Log("resolve: %08X is texel %ld,%ld of the %ux%u image at %08X", destBase, destCol, destRow, image.width, image.height, imageBase);
+                base = imageBase;
+                height = image.height;
+                break;
+            }
+        }
         // (A zero pitch has no rows to find a band in: the copy stays an image of its own, as before.)
         // [nascar] (Not for a tile placed by its window offset, destByWy: it is already at its row of the image.)
-        if (!noBands && !placedInImage && !destByWy && rect.top == 0 && rect.bottom > 0 && pitch != 0)
+        if (!noBands && !placedByColumn && !placedInImage && !destByWy && rect.top == 0 && rect.bottom > 0 && pitch != 0)
         {
             const uint32_t rowBytes = pitch * guestBpp;
             // Every image the destination is a row of. Two can hold it (images that overlap in memory,
@@ -8704,8 +9216,30 @@ void Resolve()
                 destRow = LONG(band.row);
             }
         }
+        // [pes2009] REGPU_TRACE_COLUMN_TILES: where this copy lands and why.
+        if (g_sw_REGPU_TRACE_COLUMN_TILES && ColumnTraceSurface(gpureg::Get(RB_SURFACE_INFO)) && ColumnTraceBudget(kColumnResolve))
+        {
+            const uint32_t offsetReg = gpureg::Get(PA_SC_WINDOW_OFFSET);
+            const int32_t windowY = int32_t((offsetReg >> 16) << 17) >> 17;
+            const char* why = columnTile ? (columnFromDest ? "yes (by dest)" : "yes")
+                : noColumnTiles          ? "no (REGPU_NO_COLUMN_TILES)"
+                : placedInImage          ? "no (placed in image)"
+                : windowX >= 0           ? "no (window x offset >= 0)"
+                : rect.left != LONG(-windowX) ? "no (rect left != -window x)"
+                : (rect.left & 31)       ? "no (rect left not 32-aligned)"
+                                         : "no (rect left past the pitch)";
+            const auto known = g_r.resolved.find(base);
+            Log("column: resolve to %08X control %08X rect %ld,%ld-%ld,%ld (raw %g,%g-%g,%g, tile %ld,%ld-%ld,%ld) window offset %d,%d (%08X) mode cntl %08X "
+                "scissor %08X %08X surface %08X colour %08X pitch %u declared %u bpp %u: column %s, bytes %X, row base %08X -> image %08X %ux%u row %ld "
+                "(frame %llu, image %s, last resolved frame %lld)",
+                destBase, control, rect.left, rect.top, rect.right, rect.bottom, x0, y0, x1, y1, tile.left, tile.top, tile.right, tile.bottom, windowX, windowY,
+                offsetReg, gpureg::Get(PA_SU_SC_MODE_CNTL), gpureg::Get(PA_SC_WINDOW_SCISSOR_TL), gpureg::Get(PA_SC_WINDOW_SCISSOR_BR),
+                gpureg::Get(RB_SURFACE_INFO), gpureg::Get(RB_COLOR_INFO), pitch, declaredHeight, guestBpp, why, columnBytes, rowBase, base, width, height,
+                long(destRow), (unsigned long long)g_r.frame, known != g_r.resolved.end() && known->second.resource ? "exists" : "new",
+                known != g_r.resolved.end() && known->second.frame != ~0ull ? (long long)known->second.frame : -1ll);
+        }
         // The band's rows in the image (what the write-backs copy).
-        const D3D12_RECT imageRect{ rect.left, rect.top + destRow, rect.right, rect.bottom + destRow };
+        const D3D12_RECT imageRect{ rect.left + destCol, rect.top + destRow, rect.right + destCol, rect.bottom + destRow };
         g_r.resolved[base].guestBpp = guestBpp;
         // [nascar] REGPU_TRACE_TILE_TEX: the rows this resolve writes into its image.
         if (NascarTileTex::On())
@@ -8768,8 +9302,24 @@ void Resolve()
         // that alpha for equality (FH1's final composite picks scene samples whose alpha matches the
         // centre's), so the copy rounds it as the hardware's does. REGPU_NO_RESOLVE_ALPHA2=1: as before.
         static LiveSwitch noAlpha2("REGPU_NO_RESOLVE_ALPHA2");
-        const uint32_t blitFlags = (toGamma ? 1u : 0u) | (!depth && destFormat == 7 && !noAlpha2 ? 2u : 0u);
-        BlitResolve(depth, base, width, height, format, rect, depth ? 1.0f : std::ldexp(1.0f, bias), false, destRange, blitFlags, destRow);
+        // [pes2009] REGPU_K8_RESOLVE_ALPHA=1: a colour copy to a k_8 image takes the surface's alpha (into every channel
+        // of our image, so a fetch with any swizzle and the write-back read it). PES 2009's pitch: its shadow pass
+        // draws only alpha (colour mask 8, MAX blend) on 160005A0 and copies it as k_8 to 1EE85000; a full-screen
+        // quad then darkens the pitch pre-render (1D690000) by that mask. Read from red, the mask was the surface's
+        // white RGB: everything in full shadow, the pre-render black, the pitch black (Xenos too: same red rule).
+        // Off: the red (after the swap) as before.
+        static LiveSwitch k8Alpha("REGPU_K8_RESOLVE_ALPHA");
+        const bool k8FromAlpha = k8Alpha && !depth && destFormat == 2;
+        if (k8FromAlpha)
+        {
+            static std::mutex k8LogMutex;
+            static std::set<uint32_t> k8Logged;
+            std::lock_guard k8Lock(k8LogMutex);
+            if (k8Logged.size() < 64 && k8Logged.insert(base).second)
+                Log("resolve: k_8 copy to %08X (%ux%u) takes the source alpha (REGPU_K8_RESOLVE_ALPHA)", base, width, height);
+        }
+        const uint32_t blitFlags = (toGamma ? 1u : 0u) | (!depth && destFormat == 7 && !noAlpha2 ? 2u : 0u) | (k8FromAlpha ? 4u : 0u);
+        BlitResolve(depth, base, width, height, format, rect, depth ? 1.0f : std::ldexp(1.0f, bias), false, destRange, blitFlags, destRow, destCol);
         // [nascar] NASCAR 09 resolves a 1x full-screen pass (to 0D63F000, ~400 draws, before the 4x MSAA tile pass of
         // the 3D scene): that resolve ended the scene, so DLSS / FSR / NR ran on that image and the real scene (the
         // tile pass) was drawn at full size afterwards. Only a resolve from a multisampled surface (NASCAR's tile
@@ -8787,6 +9337,20 @@ void Resolve()
         if (!depth && sceneSurface && g_upscale.fullResolveBase == ~0u && width >= kWidth && rect.left == 0 && rect.right >= LONG(kWidth) &&
             rect.bottom >= LONG(kHeight))
             g_upscale.fullResolveBase = base;
+        // [smallscene]
+        const DXGI_FORMAT sceneFormat = depth ? DXGI_FORMAT_UNKNOWN : g_r.resolved[base].format;
+        const bool smallScene = !depth && width >= kWidth && (destFormat == 6 || sceneFormat == DXGI_FORMAT_R16G16B16A16_FLOAT) && SmallSceneRect(rect);
+        if (smallScene && g_upscale.fullResolveBase == ~0u)
+            g_upscale.fullResolveBase = base;
+        if (smallScene && g_scenePhase)
+        {
+            if (g_temporal)
+                CopySceneDepth(rect);
+            g_upscale.pendingScene = base;
+            g_sceneFromTiles = false;
+            g_sceneSmall = true;
+            g_sceneSmallSurface = gpureg::Get(0x2000 /* RB_SURFACE_INFO */);
+        }
         // Temporal upscaling: each tile of the main view keeps its depth before it is cleared.
         if (g_temporal && g_scenePhase && !depth)
         {
@@ -8852,7 +9416,7 @@ void Resolve()
         {
             const uint32_t msaa = (gpureg::Get(RB_SURFACE_INFO) >> 16) & 3;
             // (A band is keyed by its own address, so each is asked about; the copy covers its rows of the image.)
-            request = ask({ destRow ? destBase : base, width, height, destFormat, depth, msaa == 2 ? 4u : msaa == 1 ? 2u : 1u, int32_t(wbRect.top), int32_t(wbRect.bottom) });
+            request = ask({ destRow || destCol ? destBase : base, width, height, destFormat, depth, msaa == 2 ? 4u : msaa == 1 ? 2u : 1u, int32_t(wbRect.top), int32_t(wbRect.bottom) });
         }
         else
         {
@@ -8883,7 +9447,7 @@ void Resolve()
         const bool anyFormat = destFormat == 6 || !g_writeback8888Only;
         // [nascarpostrace] (A clamped copy goes the deferred way: WriteResolveToGuest writes every row of the image.)
         if (request.mode == regpu::Writeback::Mode::Now && !depth && anyFormat && !wbClamped)
-            WriteResolveToGuest(base, width, height, info);
+            WriteResolveToGuest(base, width, height, info, request.point);
         else if ((request.mode == regpu::Writeback::Mode::Deferred || (request.mode == regpu::Writeback::Mode::Now && wbClamped)) && (depth || anyFormat))
             QueueDeferredWriteback(base, width, height, info, depth, wbRect, request);
     }
@@ -8925,6 +9489,20 @@ void Resolve()
                 control, int((control >> 8) & 1), int((control >> 9) & 1), rect.left, rect.top, rect.right, rect.bottom, clearRect.left, clearRect.top, clearRect.right,
                 clearRect.bottom, offsetReg, (gpureg::Get(PA_SU_SC_MODE_CNTL) >> 16) & 1, C().colorBase, C().depthBase, gpureg::Get(RB_COLOR_CLEAR), gpureg::Get(RB_DEPTH_CLEAR));
     }
+    // [pes2009] REGPU_CLEAR_EXTEND_COLUMNS=1: the same for tiles side by side. A clearing resolve that covers the
+    // surface's whole EDRAM width (rect at least a pitch wide, the pitch narrower than the pass) readies the
+    // EDRAM for the tiles to its right as well: on the console they are the same EDRAM, here they are the
+    // columns to the right on the host surface, which were never cleared. PES 2009's menu layer (2x MSAA,
+    // pitch 640, two columns): only the left tile's resolve clears (control 00100340, the right one 00100040),
+    // the right column kept its old depth / stencil, and the menu box and its text failed their tests there
+    // (the box and text were cut at x = 640, the background, drawn without them, was whole).
+    static LiveSwitch clearColumns("REGPU_CLEAR_EXTEND_COLUMNS");
+    if (clearColumns && !noClearExtend && !merged && surfacePitch && surfacePitch < PassWidth() && uint32_t(rect.right - rect.left) >= surfacePitch)
+        clearRect.right = std::max<LONG>(clearRect.right, LONG(PassWidth()));
+    if (g_sw_REGPU_TRACE_COLUMN_TILES && ((control >> 8) & 3) && ColumnTraceSurface(gpureg::Get(RB_SURFACE_INFO)) && ColumnTraceBudget(kColumnResolve))
+        Log("column: resolve to %08X clears%s%s rect %ld,%ld-%ld,%ld (copy rect %ld,%ld-%ld,%ld, surface pitch %u, pass %ux%u%s)", gpureg::Get(RB_COPY_DEST_BASE),
+            ((control >> 8) & 1) ? " colour" : "", ((control >> 9) & 1) ? " depth/stencil" : "", clearRect.left, clearRect.top, clearRect.right,
+            clearRect.bottom, rect.left, rect.top, rect.right, rect.bottom, surfacePitch, PassWidth(), PassHeight(), merged ? ", merged" : ""); // [pes2009]
     if ((control >> 8) & 1) // colour clear (ARGB)
     {
         const uint32_t c = gpureg::Get(RB_COLOR_CLEAR);
@@ -9785,6 +10363,8 @@ bool RendererCompileIdle()
     return g_stats.busy.load() == 0 && !warming && nowMs - g_stats.lastColdMs.load() > 2000;
 }
 
+uint32_t regpu::ResolvedDepthIndex(uint32_t minWidth) { return ResolvedDepthIndexImpl(minWidth); }
+uint32_t regpu::DrawRegister(uint32_t index) { return gpureg::Get(index & 0x7FFF); }
 void RendererSaveCaches()
 {
     g_diskWriter.Flush();
@@ -10091,7 +10671,7 @@ struct DeferredWriteback
     UINT pitch = 0, hostW = 0, hostH = 0;
     DXGI_FORMAT hostFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
     uint32_t base = 0, width = 0, height = 0, info = 0, x0 = 0, x1 = 0, y0 = 0, y1 = 0;
-    bool depth = false;
+    bool depth = false, point = false;
     // Fence-ordered write-back (FenceWritebacks): generation << 2 | state (0 waiting, 1 being written,
     // 2 written); the generation changes each time the entry is reused, so a late claim cannot take
     // the next use's entry.
@@ -10147,9 +10727,9 @@ uint32_t EncodeDepth20e4(float v)
 // a D24FS8 copy: 32-bit words, the 20e4 float depth in the top 24 bits. (From the FM4 port: 8888
 // only before, and the top-left texel of each scaled pixel.)
 void WriteResolvePixels(const uint8_t* pixels, UINT pitch, DXGI_FORMAT hostFormat, UINT hostW, UINT hostH, uint32_t base, uint32_t width,
-    uint32_t info, bool depth, uint32_t x0, uint32_t x1, uint32_t y0, uint32_t y1)
+    uint32_t info, bool depth, uint32_t x0, uint32_t x1, uint32_t y0, uint32_t y1, bool pointRequested)
 {
-    static LiveSwitch pointColor("REGPU_WRITEBACK_POINT");
+    static LiveSwitch pointColor("REGPU_WRITEBACK_POINT"), noPointRequests("REGPU_NO_WRITEBACK_POINT_REQUESTS");
     const uint32_t endian = info & 7, destFormat = depth ? 6 : (info >> 7) & 0x3F;
     const bool swapRB = !depth && ((info >> 24) & 1);
     uint32_t log2Bytes = 2;
@@ -10157,7 +10737,7 @@ void WriteResolvePixels(const uint8_t* pixels, UINT pitch, DXGI_FORMAT hostForma
         return;
     const uint32_t bytes = 1u << log2Bytes, pitchTexels = (width + 31) & ~31u;
     const UINT hostBpp = hostFormat == DXGI_FORMAT_R16G16B16A16_FLOAT ? 8 : 4;
-    const bool point = depth || pointColor;
+    const bool point = depth || pointColor || (pointRequested && !noPointRequests); // [wbpoint]
     uint8_t* guest = GuestPtr<uint8_t>(GpuPhysToGuest(base));
     // The host texels [first, last) that game pixel i of n covers when the n pixels span `host`
     // texels: at least one, and only the one at its centre when point sampling.
@@ -10356,7 +10936,7 @@ bool ClaimAndWrite(DeferredWriteback& w, uint64_t generation)
         NowUsForWriteback() - w.queuedUs, g_r.frame - w.queuedFrame); // [nascarpostrace]
     if (SUCCEEDED(w.buffer->Map(0, nullptr, reinterpret_cast<void**>(const_cast<uint8_t**>(&pixels)))) && pixels)
     {
-        WriteResolvePixels(pixels, w.pitch, w.hostFormat, w.hostW, w.hostH, w.base, w.width, w.info, w.depth, w.x0, w.x1, w.y0, w.y1);
+        WriteResolvePixels(pixels, w.pitch, w.hostFormat, w.hostW, w.hostH, w.base, w.width, w.info, w.depth, w.x0, w.x1, w.y0, w.y1, w.point);
         NoteOurWriteback(w.base, w.guardLo, w.guardHi); // [nascarpostrace]
         const D3D12_RANGE none{ 0, 0 };
         w.buffer->Unmap(0, &none);
@@ -10436,6 +11016,7 @@ void QueueDeferredWriteback(uint32_t base, uint32_t width, uint32_t height, uint
     w.height = height;
     w.info = info;
     w.depth = depth;
+    w.point = request.point;
     w.x0 = x0, w.x1 = x1, w.y0 = y0, w.y1 = y1;
     // [nascarpostrace] What the write-back will cover, and what the title has there now (WritebackReuseGuard).
     uint32_t log2Bytes = 2;
@@ -10501,7 +11082,7 @@ uint64_t FenceSubmitImpl()
     return lastValue;
 }
 
-void WriteResolveToGuest(uint32_t base, uint32_t width, uint32_t height, uint32_t info)
+void WriteResolveToGuest(uint32_t base, uint32_t width, uint32_t height, uint32_t info, bool point)
 {
     const auto it = g_r.resolved.find(base);
     if (it == g_r.resolved.end() || !it->second.resource || !width || !height ||
@@ -10546,7 +11127,7 @@ void WriteResolveToGuest(uint32_t base, uint32_t width, uint32_t height, uint32_
             WritebackFootprint(width, log2Bytes, 0, width, 0, height, lo, hi);
         LogWriteback("now", base, width, height, info, false, 0, width, 0, height, lo, hi, 0, 0);
     }
-    WriteResolvePixels(pixels, pitch, r.format, r.hostWidth, r.hostHeight, base, width, info, false, 0, width, 0, height);
+    WriteResolvePixels(pixels, pitch, r.format, r.hostWidth, r.hostHeight, base, width, info, false, 0, width, 0, height, point);
     buffer->Unmap(0, nullptr);
     NoteResolvedMemory(base, r); // our own write: not a reuse of the memory
     Log("resolve: wrote %ux%u back to guest memory at %08X (format %u, endian %u, swap %u)", width, height, base, (info >> 7) & 0x3F, info & 7,
@@ -10581,11 +11162,19 @@ void TranslatePiece(DrawContext& ctx, uint32_t i)
     ctx.worker = true;
     DrawContext* saved = t_context;
     t_context = &ctx;
+    // [cpdrawstate] The command processor takes pieces too (RendererRunPieces): the state it last set on the
+    // main list (g_drawState: pipeline, tables, viewport, scissor, topology, index buffer) is kept for after the
+    // piece. Overwritten by the piece's, the main list's next draws skipped setting what the piece's list had set,
+    // and drew with the wrong pipeline and textures: BF:BC's main menu lost its logo and white texts (drawn
+    // straight away after the parallel scene) in the ~30% of frames where the command processor had taken a
+    // piece (owner, 28 Nov: "the white texts turn black for a moment"; never with NR, which turns the pieces off).
+    const DrawState savedState = g_drawState;
     ListPrologue(recorder);
     g_drawState.Invalidate();
     g_workers.job(i);
     g_r.drawsThisFrame += ctx.draws;
     t_context = saved;
+    g_drawState = savedState;
     const auto t1 = std::chrono::steady_clock::now();
     real->Close();
     g_workers.lists[i] = real;
@@ -10671,6 +11260,21 @@ bool RendererIsResolveDraw()
 }
 
 uint64_t RendererFenceSubmit() { return FenceSubmitImpl(); }
+
+void RendererCurrentShaders(uint64_t& vs, uint64_t& ps) { vs = C().vsHash, ps = C().psHash; }
+
+uint32_t RendererCurrentVertexFetches(uint32_t* out, uint32_t most)
+{
+    std::lock_guard lock(g_shaderMutex);
+    const auto it = g_r.shaders.find(C().vsHash);
+    if (it == g_r.shaders.end())
+        return 0;
+    uint32_t n = 0;
+    for (uint32_t k : it->second->info.vertexFetchConstants)
+        if (n < most)
+            out[n++] = k;
+    return n;
+}
 
 bool RendererTruthfulFences()
 {
@@ -11047,23 +11651,39 @@ bool OcclusionLookup(uint32_t& samples, uint32_t& total, UINT order, const std::
     return true;
 }
 
-void RendererTrackTile(RendererTile& tile)
+// [tilesurf] A logged draw moves this thread's (the command processor's) tile state on as DrawImpl would: also the
+// surface, and a widened first tile is the tile pass now (BF:BC's fix, merged with the [pes2009] column origin).
+void RendererTrackTile(uint32_t widen, const int32_t widenedRect[4])
 {
     const uint32_t mode = gpureg::Get(RB_MODECONTROL) & 7;
     if (mode != 4 && mode != 5)
         return;
+    RendererForceTileWiden(true, widen != 0, widenedRect); // (the answer given as it was logged, not a second Widen)
     const D3D12_RECT scissor = WindowScissor();
+    const bool widened = TileMerge::t_widened;
+    RendererForceTileWiden(false, false, nullptr);
     const uint32_t offsetReg = gpureg::Get(PA_SC_WINDOW_OFFSET);
     const int32_t wy = ((gpureg::Get(PA_SU_SC_MODE_CNTL) >> 16) & 1) ? int32_t((offsetReg >> 16) << 17) >> 17 : 0;
+    const int32_t wx = ((gpureg::Get(PA_SU_SC_MODE_CNTL) >> 16) & 1) ? int32_t(offsetReg << 17) >> 17 : 0; // [pes2009]
     const bool full = scissor.left <= 0 && scissor.top <= 0 && scissor.right >= LONG(PassWidth()) && scissor.bottom >= LONG(PassHeight());
-    if (!full)
+    if (!full || widened)
     {
-        tile.originY = -wy;
-        tile.rect[0] = scissor.left;
-        tile.rect[1] = scissor.top;
-        tile.rect[2] = scissor.right;
-        tile.rect[3] = scissor.bottom;
+        g_tile.originY = -wy;
+        g_tile.originX = -wx; // [pes2009]
+        g_tile.rect = scissor;
+        g_tile.surface = gpureg::Get(RB_SURFACE_INFO);
     }
+}
+
+void RendererGetTile(RendererTile& tile)
+{
+    tile.originY = g_tile.originY;
+    tile.originX = g_tile.originX; // [pes2009]
+    tile.rect[0] = g_tile.rect.left;
+    tile.rect[1] = g_tile.rect.top;
+    tile.rect[2] = g_tile.rect.right;
+    tile.rect[3] = g_tile.rect.bottom;
+    tile.surface = g_tile.surface;
 }
 
 uint32_t RendererTileWidenNow(int32_t rect[4])
@@ -11121,6 +11741,7 @@ void RendererForceTileWiden(bool set, bool widened, const int32_t rect[4])
 void RendererSetTile(const RendererTile& tile)
 {
     g_tile.originY = tile.originY;
+    g_tile.originX = tile.originX; // [pes2009]
     g_tile.rect = { tile.rect[0], tile.rect[1], tile.rect[2], tile.rect[3] };
     // [nascarpiecetile] The next tile as the command processor knew it when the snapshot was taken (a worker's own
     // thread_local g_nextTile never sees the tile resolves). REGPU_NO_PIECE_NEXT_TILE=1: as before (A/B).
@@ -11133,6 +11754,7 @@ void RendererSetTile(const RendererTile& tile)
         g_nextTile.surface = tile.nextSurface;
         g_nextTile.depthBase = tile.nextDepthBase;
     }
+    g_tile.surface = tile.surface; // [tilesurf]
 }
 
 void RendererTrackNextTile(RendererTile& tile)
@@ -11500,6 +12122,8 @@ void DrawImpl(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
     if (!g_r.ok)
         Init();
     const uint32_t edramMode = gpureg::Get(RB_MODECONTROL) & 7;
+    if (g_nrLate.pending && !C().worker) // [nrlate] the title's last post-processing draw is done
+        NrLateRun();
     if (edramMode == 6)
     {
         Resolve();
@@ -11540,7 +12164,20 @@ void DrawImpl(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
     // REGPU_SCENE_STEP_ANY_MSAA=1 (live): MSAA draws count again, as before.
     static LiveSwitch sceneStepAnyMsaa("REGPU_SCENE_STEP_ANY_MSAA");
     const uint32_t stepSurface = gpureg::Get(0x2000 /* RB_SURFACE_INFO */);
-    if (g_upscale.pendingScene != ~0u && g_scenePhase && (stepSurface & 0x3FFF) < kWidth &&
+    // [scenetiles] A scene put together from MSAA tiles: its post-processing may draw at full width (Euro: every
+    // effect pass draws into a 1280-wide target), so any draw that is not MSAA and samples it starts the step.
+    // [fullwidthstep] (FIFA 07, 29 Dec 2026) A scene without MSAA is one 1280-wide surface, and the title's only post-processing pass in play is as wide:
+    // nothing narrower reads the scene, so DLSS / DLAA / FSR / NR never ran in a match (only in close-ups with a blur). For such a title any draw without MSAA that
+    // samples the resolved scene starts the step. Off by default: a title whose 3D effects read a copy of the scene and draw on would be upscaled too early.
+    // Only for a colour image (8888 or 16-bit float): FIFA 07 first resolves the players' shadow mask (k_4_4_4_4, full screen) and its pitch reads that.
+    static LiveSwitch stepFullWidth("REGPU_SCENE_STEP_FULL_WIDTH");
+    bool fullWidthScene = false;
+    if (stepFullWidth && g_upscale.pendingScene != ~0u && g_scenePhase && (stepSurface & 0x3FFF) >= kWidth)
+        if (const auto it = g_r.resolved.find(g_upscale.pendingScene); it != g_r.resolved.end())
+            fullWidthScene = it->second.guestFormat == 6 || it->second.guestFormat == 26 || it->second.guestFormat == 32;
+    if (g_upscale.pendingScene != ~0u && g_scenePhase &&
+        (g_sceneSmall ? stepSurface != g_sceneSmallSurface
+                      : (stepSurface & 0x3FFF) < kWidth || ((g_sceneFromTiles || fullWidthScene) && ((stepSurface >> 16) & 3) == 0)) &&
         (((stepSurface >> 16) & 3) == 0 || sceneStepAnyMsaa))
     {
         bool samples = false;
@@ -11555,8 +12192,24 @@ void DrawImpl(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
             g_upscale.pendingScene = ~0u;
             if (g_temporal)
                 g_tstat.sceneDone++;
+            // [scenetiles] Which image the scene step took (each time it changes, at most 20 lines).
+            static uint32_t stepLogged = 0, stepLast = ~0u;
+            if (base != stepLast && stepLogged < 20)
+            {
+                stepLogged++;
+                stepLast = base;
+                Log("upscale: frame %llu: scene step on %08X (draw into surface %08X%s)", (unsigned long long)g_r.frame, base,
+                    stepSurface, g_sceneSmall ? ", scene smaller than the screen" : g_sceneFromTiles ? ", scene from MSAA tiles" : "");
+            }
             UpscaleScene(base);
         }
+    }
+    if (g_nrLate.sceneFrame == g_r.frame && !C().worker && !g_noNrLate && regpu::GetHost().neuralAfterDraw &&
+        regpu::GetHost().neuralAfterDraw(C().vsHash, C().psHash)) // [nrlate]
+    {
+        g_nrLate.seenFrame = g_r.frame;
+        g_nrLate.base = gpureg::Get(RB_COLOR_INFO) & 0xFFF;
+        g_nrLate.pending = g_nrLate.earlyFrame != g_r.frame;
     }
     {
         // A draw reached a shader we have not seen: a new level or object has loaded. Before the
@@ -11603,6 +12256,7 @@ void DrawImpl(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
     LiveSwitch &asyncShaders = g_sw_REGPU_ASYNC_SHADERS;
     const bool shadersPending = vs.state.load(std::memory_order_acquire) == CompiledShader::Pending || ps.state.load(std::memory_order_acquire) == CompiledShader::Pending;
     g_screenPassDraw = (initiator & 0x3F) == 8 || (initiator >> 16) <= 6; // (before both skip checks)
+    g_smallTargetDraw = (gpureg::Get(RB_SURFACE_INFO) & 0x3FFF) <= 512; // [bakeonce]
     if (shadersPending && SkippableDraw(edramMode == 5, gpureg::Get(RB_BLENDCONTROL0)))
     {
         g_skippedPipeline++;
@@ -11727,7 +12381,7 @@ void DrawImpl(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
     // Temporal upscaling: the main view's draws in the scene also write motion vectors (their
     // shaders' motion variants, once compiled; until then the draw has no motion).
     const bool cullable = (initiator & 0x3F) != 8 && (initiator & 0x3F) != 1;
-    const bool wantMotion = g_temporal && g_scenePhase && edramMode == 4 && WidePass();
+    const bool wantMotion = g_temporal && g_scenePhase && edramMode == 4 && ScenePass();
     g_plainRectDraw = (initiator & 0x3F) == 8 && !ps.info.usedTextureSlots && !vs.info.usedTextureSlots;
     const CompiledShader* mvs = wantMotion ? MotionShader(vs) : nullptr;
     const CompiledShader* mps = wantMotion ? MotionShader(ps) : nullptr;
@@ -11737,7 +12391,7 @@ void DrawImpl(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
         g_tstat.draws++;
         if (edramMode == 4)
             g_tstat.edram4++;
-        if (WidePass())
+        if (ScenePass())
             g_tstat.widePass++;
         if (wantMotion)
             g_tstat.wantMotion++;
@@ -12130,13 +12784,21 @@ void DrawImpl(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
     // for REGPU_WIDE_FOV < 100 remains; otherwise the view is narrowed here (Hor+ without the
     // game's culling knowing).
     {
-        const float wide = WidePass() ? OutputWide() : 1.0f;
-        const float extent = WidePass() ? ViewExtent() : 1.0f;
-        const bool gameWidened = g_gameWidescreen.load(std::memory_order_relaxed);
+        const bool widePass = WidePass() && OutputWide() > 1.0f && !OwnView();
+        const float wide = widePass ? OutputWide() : 1.0f;
+        const float extent = widePass ? ViewExtent() : 1.0f;
+        bool gameWidened = g_gameWidescreen.load(std::memory_order_relaxed);
+        // [wide] the HUD in 3D with a 16:9 camera of its own (Host::wideHud)
+        if (gameWidened && wide > 1.0f && regpu::GetHost().wideHud && FullPitch() && !((gpureg::Get(RB_SURFACE_INFO) >> 16) & 3) &&
+            // no depth test, or one that always passes (EA's 2008 football menus leave it on that way)
+            (!(gpureg::Get(0x2200 /* RB_DEPTHCONTROL */) & 2) || ((gpureg::Get(0x2200) >> 4) & 7) == 7) && regpu::GetHost().wideHud(C().vsHash, C().psHash))
+            gameWidened = false;
         vc->vwide[0] = gameWidened ? 1.0f : 1.0f / extent;
         vc->vwide[1] = wide / extent;
         LiveSwitch &noSqueeze = g_sw_REGPU_NO_HUD_SQUEEZE; // A/B: 2D stretched with the view
         vc->vwide[2] = noSqueeze ? 1.0f : 1.0f / wide;
+        if (wide > 1.0f && regpu::GetHost().wideFlat && g_gameWidescreen.load(std::memory_order_relaxed) && regpu::GetHost().wideFlat(C().vsHash, C().psHash)) // [wide]
+            vc->vwide[2] = 1.0f;
         vc->vwide[3] = 1; // set after the textures are bound (below)
     }
     if (!vs.info.vertexFetchLayout.empty())
@@ -12144,7 +12806,7 @@ void DrawImpl(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
     vc->info[0] = uint32_t(listOffset);
     vc->info[1] = (initiator & 0x3F) == 1 ? 2 : 0;
     vc->vdepth[0] = PolygonOffsetDepth();
-    vc->vdepth[1] = vc->vdepth[2] = vc->vdepth[3] = 0;
+    vc->vdepth[1] = 256.0f, vc->vdepth[2] = 65536.0f, vc->vdepth[3] = 0; // (y, z: factors of the byte swap for Intel, [intelswap])
     // Viewport transform in the vertex shader (see hlsl.cpp).
     vc->vscale[0] = RegFloat(PA_CL_VPORT_XSCALE);
     vc->vscale[1] = RegFloat(PA_CL_VPORT_YSCALE);
@@ -12420,6 +13082,8 @@ void DrawImpl(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
         // shader for textures that live on the GPU (resolves). Decoded ones are swizzled already.
         LiveSwitch &noGpuSwizzle = g_sw_REGPU_NO_GPU_SWIZZLE;
         const ResolvedTexture* resolvedPtr = ResolvedFor(fetch);
+        if (LiveSwitch &traceColumns = g_sw_REGPU_TRACE_COLUMN_TILES; traceColumns && !cube && !volume) // [pes2009]
+            ColumnTraceFetch(fetch, resolvedPtr);
         const bool onGpu = (!noGpuSwizzle && fetch.Type() == 2 && resolvedPtr != nullptr) || native;
         // Our resolved textures keep red and blue in place; when the title
         // resolved with the swap bit, its fetch swizzle expects them exchanged.
@@ -12510,8 +13174,15 @@ void DrawImpl(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
         tb[2] = tb[3] = 1.0f;
         if (onGpu && resolvedPtr && !cube && resolvedPtr->width && resolvedPtr->height && resolvedPtr->resource)
         {
-            tb[2] = std::min(1.0f, float(fetch.Width()) / float(resolvedPtr->width));
-            tb[3] = std::min(1.0f, float(fetch.Height()) / float(resolvedPtr->height));
+            // [nobk-widefetch] A fetch can also declare an image wider or taller than the resolved image it lands in: UCL 06-07
+            // resolves its crowd (1024 wide, pitch 2048) into an image first made 1280 wide and samples it as 2048x2048
+            // k_4_4_4_4. Clamped to 1, 0..1 spanned the 1280 columns: every spectator was read 0.625x too far left and the mips
+            // the game makes from the atlas did not fit it. The texels past the image are outside it either way.
+            // REGPU_NARROW_DECLARED_ONLY=1 (live): clamped to 1 as before.
+            static LiveSwitch narrowOnly("REGPU_NARROW_DECLARED_ONLY");
+            const float limit = narrowOnly ? 1.0f : 16.0f;
+            tb[2] = std::min(limit, float(fetch.Width()) / float(resolvedPtr->width));
+            tb[3] = std::min(limit, float(fetch.Height()) / float(resolvedPtr->height));
         }
         ti[1] = fetch.Width();
         ti[2] = fetch.Height();
@@ -12601,7 +13272,16 @@ void DrawImpl(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
         pc->info[2] |= 1u << 16;
     // HUD and menus sample ordinary textures; full-screen layers sample resolved targets
     // and must keep spanning the width (squeezing them warped the image outside 16:9).
-    vc->vwide[3] = g_drawSamplesResolve ? 0.0f : 1.0f;
+    // [nascarwide] Unless the draw is cut to a box inside the screen, clear of both sides: a picture in the HUD of something drawn before (NASCAR
+    // 09's rear mirror, 442 to 830), kept in the 16:9 middle with its frame. REGPU_NO_WIDE_INSET=1 (live): as before.
+    bool inset = false;
+    if (g_drawSamplesResolve && FullPitch() && ScaleWide() != ScaleY())
+    {
+        static LiveSwitch noInset("REGPU_NO_WIDE_INSET");
+        const D3D12_RECT box = WindowScissor();
+        inset = !noInset && box.left > 0 && box.right < LONG(kWidth) && box.right > box.left;
+    }
+    vc->vwide[3] = g_drawSamplesResolve && !inset ? 0.0f : 1.0f;
 
     Section(5);
     // Viewport. The viewport transform happens in the vertex shader; D3D maps 1:1.
@@ -12610,7 +13290,7 @@ void DrawImpl(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
     // reset the window offset to zero and use tile-relative coordinates instead:
     // those land in the current tile, so shift them by the tile's origin.
     D3D12_RECT scissor = WindowScissor();
-    float shiftY = 0;
+    float shiftY = 0, shiftX = 0; // [pes2009] shiftX: REGPU_COLUMN_TILE_ORIGIN_X
     {
         const uint32_t offsetReg = gpureg::Get(PA_SC_WINDOW_OFFSET);
         const int32_t wy = ((gpureg::Get(PA_SU_SC_MODE_CNTL) >> 16) & 1) ? int32_t((offsetReg >> 16) << 17) >> 17 : 0;
@@ -12649,10 +13329,18 @@ void DrawImpl(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
                                                     int(bool(g_sw_REGPU_TILE_SHIFT_WY)), int(bool(g_sw_REGPU_TRACE_TILE_DRAWS)), getenv("REGPU_NO_TILE_CLEAR_FIX") ? 1 : 0,
                                                     getenv("REGPU_NO_TILE_DEST_WY") ? 1 : 0, getenv("REGPU_NO_PREDICATION") ? 1 : 0), true);
         (void)tileSwitchesLogged;
+        // [pes2009] REGPU_COLUMN_TILE_ORIGIN_X=1: tiles side by side get the same treatment in x (PES 2009's 2-tile
+        // 2x MSAA menu layer: the right tile is drawn with window offset -640 and vertex window offset on). A
+        // tile-relative draw (window offset 0, full scissor) in the right tile is moved 640 right and clipped to the
+        // tile, as the rows are for tiles one above the other. Off: x untouched, as before.
+        static LiveSwitch originXOn("REGPU_COLUMN_TILE_ORIGIN_X");
+        const int32_t wx = ((gpureg::Get(PA_SU_SC_MODE_CNTL) >> 16) & 1) ? int32_t(offsetReg << 17) >> 17 : 0;
+        const D3D12_RECT scissorIn = scissor; // (REGPU_TRACE_COLUMN_TILES)
         if (!full || TileMerge::t_widened)
         {
             // (A merged first tile is the tile pass now: its draws are not shifted into an older tile.)
             g_tile.originY = -wy;
+            g_tile.originX = -wx; // [pes2009]
             g_tile.rect = scissor;
             g_tile.surface = gpureg::Get(RB_SURFACE_INFO);
         }
@@ -12663,9 +13351,13 @@ void DrawImpl(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
         // Another MSAA view of the tiled surface itself (stencil clears of a composite) is still
         // tile-relative.
         // [nascar] REGPU_NO_TILE_RELATIVE=1 (A/B): full-screen draws after a tile pass are never shifted into the last tile.
-        else if (static LiveSwitch noTileRelative("REGPU_NO_TILE_RELATIVE"); !noTileRelative && g_tile.originY != 0 && (g_tile.surface == ~0u || g_tile.surface == gpureg::Get(RB_SURFACE_INFO) || (!g_noForeignTile && ForeignNativeMsaa() >= 0)))
+        else if (static LiveSwitch noTileRelative("REGPU_NO_TILE_RELATIVE"); !noTileRelative && (g_tile.originY != 0 || (originXOn && g_tile.originX != 0)) &&
+                 (g_tile.surface == ~0u || g_tile.surface == gpureg::Get(RB_SURFACE_INFO) || (!g_noForeignTile && ForeignNativeMsaa() >= 0)))
         {
+            if (g_tile.originY != 0) // (as before: y is shifted only for tiles one above the other)
             shiftY = float(g_tile.originY + wy);
+            if (originXOn && g_tile.originX != 0) // [pes2009]
+                shiftX = float(g_tile.originX + wx);
             scissor.left = std::max(scissor.left, g_tile.rect.left);
             scissor.top = std::max(scissor.top, g_tile.rect.top);
             scissor.right = std::min(scissor.right, g_tile.rect.right);
@@ -12716,8 +13408,21 @@ void DrawImpl(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
                     why, g_nextTile.origin, g_nextTile.height, g_nextTile.depthBase, initiator, resetDepthCtl, offsetReg, gpureg::Get(PA_CL_VTE_CNTL),
                     scissor.left, scissor.top, scissor.right, scissor.bottom, gpureg::Get(RB_SURFACE_INFO), gpureg::Get(RB_DEPTH_INFO));
         }
+        if (LiveSwitch &traceColumns = g_sw_REGPU_TRACE_COLUMN_TILES; traceColumns) // [pes2009]
+            ColumnTraceDraw(offsetReg, scissorIn, scissor, (full ? 4u : 0u) | (shiftX != 0 ? 8u : 0u) | (shiftY != 0 ? 16u : 0u), g_tile.originX);
     }
-    const D3D12_VIEWPORT vp{ 0, shiftY * ScaleY(), float(PassWidth()) * ScaleX(), float(PassHeight()) * ScaleY(), 0, 1 };
+    D3D12_VIEWPORT vp{ shiftX * ScaleX(), shiftY * ScaleY(), float(PassWidth()) * ScaleX(), float(PassHeight()) * ScaleY(), 0, 1 };
+    // [onepixel] A draw into a single guest pixel (a pick: what is under the cursor) is one sample at that pixel's centre on the
+    // console. Scaled by an even factor no host texel lies there: the texel a point write-back takes (Writeback::point) was a
+    // quarter pixel off, across a border from what the console reads. Move the picture so that texel samples the centre.
+    // REGPU_NO_ONE_PIXEL_CENTRE=1 (live): unmoved, as before.
+    if (scissor.right - scissor.left == 1 && scissor.bottom - scissor.top == 1)
+        if (static LiveSwitch noOnePixel("REGPU_NO_ONE_PIXEL_CENTRE"); !noOnePixel)
+        {
+            const auto move = [](float scale) { return std::floor(scale / 2) + 0.5f - scale / 2; };
+            vp.TopLeftX += move(ScaleX());
+            vp.TopLeftY += move(ScaleY());
+    }
     if (scissor.right <= scissor.left || scissor.bottom <= scissor.top)
     {
         TraceSkip("empty scissor", initiator);
@@ -12761,7 +13466,7 @@ void DrawImpl(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
     // A scissor narrower than the screen in a wide pass clips 2D content (a minimap),
     // which the vertex shader keeps in the centred 16:9 area: map it the same way. Not for
     // screen layers (post-processing done in halves would leave a seam).
-    if (WidePass() && ScaleWide() != ScaleY() && !g_drawSamplesResolve && (scissor.left > 0 || scissor.right < LONG(kWidth)))
+    if (FullPitch() && ScaleWide() != ScaleY() && (!g_drawSamplesResolve || inset) && !OwnView() && (scissor.left > 0 || scissor.right < LONG(kWidth)))
     {
         const double centre = kWidth * ScaleWide() / 2.0, s = ScaleY();
         hostScissor.left = LONG(std::lround(centre + (scissor.left - double(kWidth) / 2) * s));
@@ -12900,6 +13605,13 @@ void DrawImpl(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
             (gpureg::Get(RB_STENCILREFMASK) & 0xFF) == 0xFF && ((gpureg::Get(RB_COLOR_INFO) ^ gpureg::Get(RB_DEPTH_INFO)) & 0xFFF) == 0)
         {
             float white[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+            // [pes2009] REGPU_ALIASED_DEPTH_FILL_EXACT=1: the colour the D24S8 words really read as, from the rectangle's
+            // depth (its first vertex's z) and the stencil reference, decoded in the colour surface's format: white
+            // only at depth 1. PES 2009 readies its shadow-mask target (160005A0, colour base 000) with a 4x
+            // depth-only rectangle at depth 1/256: words 00FFFEFF, white with alpha 0 ("lit"); its shadow draws then
+            // raise alpha with MAX blending and the mask is copied as k_8. Filled with alpha 1, the whole pitch was in
+            // full shadow (black). Off: white, alpha 1, as before (FH1's night light buffer, depth 1: the same).
+            static LiveSwitch exactFill("REGPU_ALIASED_DEPTH_FILL_EXACT");
             // [nascarshadow] 4 Dec (NASCAR 09): a 16_16 fixed colour surface (formats 4, 5: -32..32) is not "white" but
             // the D24S8 word read as two 16-bit fixed values. NASCAR readies its first shadow cascade (512x512 16_16 at
             // colour base 000) with a depth-only rectangle at depth 0.5, stencil FF: word 7FFFFFFF, whose upper half
@@ -12929,6 +13641,44 @@ void DrawImpl(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
                     static std::atomic<int> logged{ 0 };
                     if (logged++ < 8)
                         Log("aliased depth fill: [nascarshadow] 16_16 colour base %03X, z %g word %08X -> %g %g", C().colorBase, z, word, white[0], white[1]);
+                }
+            }
+            else if (exactFill && (initiator & 0x3F) == 8 && !vs.info.vertexFetchConstants.empty())
+            {
+                const uint32_t k = vs.info.vertexFetchConstants[0];
+                const uint32_t d0 = gpureg::Get(gpureg::FetchConstants + k * 2), d1 = gpureg::Get(gpureg::FetchConstants + k * 2 + 1);
+                if (((d1 >> 2) & 0xFFFFFF) >= 3)
+                {
+                    const uint32_t zb = __builtin_bswap32(GuestPtr<uint32_t>(GpuPhysToGuest(d0 & 0xFFFFFFFC))[2]);
+                    float z;
+                    memcpy(&z, &zb, 4);
+                    z = std::clamp(z, 0.0f, 1.0f);
+                    uint32_t depthBits;
+                    if ((gpureg::Get(RB_DEPTH_INFO) >> 16) & 1)
+                    {
+                        // D24FS8: 20e4 float (4-bit exponent biased by 15, 20-bit mantissa), as the resolve's clear reads it.
+                        if (z < std::ldexp(1.0f, -14))
+                            depthBits = uint32_t(z * std::ldexp(1.0f, 14) * 1048576.0f);
+                        else
+                        {
+                            const int e = int(std::floor(std::log2(z)));
+                            const float m = z / std::ldexp(1.0f, e) - 1.0f;
+                            depthBits = (uint32_t(e + 15) << 20) | std::min(uint32_t(m * 1048576.0f), 0xFFFFFu);
+                        }
+                    }
+                    else
+                        depthBits = uint32_t(std::lround(double(z) * 16777215.0));
+                    const uint32_t word = (depthBits & 0xFFFFFF) << 8 | (gpureg::Get(RB_STENCILREFMASK) & 0xFF);
+                    ClearColor((gpureg::Get(RB_COLOR_INFO) >> 16) & 0xF, word, word, white);
+                    static LiveSwitch traceClears("REGPU_TRACE_CLEARS");
+                    if (traceClears || g_sw_REGPU_TRACE_COLUMN_TILES)
+                    {
+                        static std::atomic<int> logged{ 0 };
+                        if (logged++ < 64)
+                            Log("aliased depth fill: z %g word %08X -> colour %g %g %g %g, colour base %03X surface %08X host %ld,%ld-%ld,%ld", z, word, white[0],
+                                white[1], white[2], white[3], C().colorBase, gpureg::Get(RB_SURFACE_INFO), hostScissor.left, hostScissor.top, hostScissor.right,
+                                hostScissor.bottom);
+                    }
                 }
             }
             C().list->ClearRenderTargetView(C().rtv, white, 1, &hostScissor);
@@ -13037,7 +13787,7 @@ void DrawImpl(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
         d.part[kTextures] = h;
         d.part[kPipeline] = uint64_t(reinterpret_cast<uintptr_t>(pso));
         d.part[kScissor] = Mix(Mix(Mix(Mix(0, uint64_t(hostScissor.left)), uint64_t(hostScissor.top)), uint64_t(hostScissor.right)), uint64_t(hostScissor.bottom)) ^
-            uint64_t(std::bit_cast<uint32_t>(vp.TopLeftY)) << 32;
+            uint64_t(std::bit_cast<uint32_t>(vp.TopLeftY)) << 32 ^ uint64_t(std::bit_cast<uint32_t>(vp.TopLeftX)) * 0x9E3779B97F4A7C15ull; // [pes2009] x shift
         d.part[kTile] = TileMerge::t_widened;
         // The data itself, every dword (a paused game rewriting geometry it draws).
         h = 0;
@@ -14295,7 +15045,8 @@ void RendererOnSwapImpl(uint64_t frameNumber, uint32_t frontBuffer)
     // The frame's occlusion counts, in one copy (ResolveOcclusion): every query in the range has ended,
     // in this list or one executed before it.
     static LiveSwitch resolveEach("REGPU_RESOLVE_EACH_QUERY");
-    if (!resolveEach && g_occlusionHeap && g_occlusionFrame == g_r.frame && g_occlusionCount > 0)
+    // [threadquery] (g_r.frame is the next frame's by now: with "== g_r.frame" the copy was never made and every query was answered 0, hidden.)
+    if (!resolveEach && g_occlusionHeap && g_occlusionFrame + 1 == g_r.frame && g_occlusionCount > 0)
     {
         const UINT first = g_r.frameIndex * kOcclusionPerFrame;
         C().list->ResolveQueryData(g_occlusionHeap.Get(), D3D12_QUERY_TYPE_OCCLUSION, first, g_occlusionCount, g_occlusionReadback.Get(), UINT64(first) * 8);
@@ -14370,6 +15121,12 @@ void RendererOnSwapImpl(uint64_t frameNumber, uint32_t frontBuffer)
                     }
                     else
                         memcpy(o, mapped + size_t(y) * d.pitch + x * 4, 4);
+                    static const bool dumpAlpha = getenv("REGPU_DUMP_ALPHA") != nullptr; // every image: its alpha as grey (atlases with a mask in it)
+                    if (dumpAlpha && d.format != DXGI_FORMAT_R32_FLOAT)
+                        o[0] = o[1] = o[2] = o[3];
+                    // [fifa09] An image whose picture is in its alpha (FIFA 09's shirt names): the alpha as grey.
+                    if (d.format == DXGI_FORMAT_R8G8B8A8_UNORM && !o[0] && !o[1] && !o[2])
+                        o[0] = o[1] = o[2] = o[3];
                     o[3] = 255;
                 }
             d.buffer->Unmap(0, nullptr);
@@ -14384,6 +15141,11 @@ void RendererOnSwapImpl(uint64_t frameNumber, uint32_t frontBuffer)
         resolveDumps.clear();
         uint8_t* data = nullptr;
         g_r.readback->Map(0, nullptr, reinterpret_cast<void**>(&data));
+        if (!data)
+        {
+            Log("renderer: the picture could not be read back: device removed reason %08lX", g_r.device->GetDeviceRemovedReason());
+            LogDeviceRemovedData();
+        }
         // Written at the render size; the region probes below work on a 1280x720 copy.
         const uint32_t dw = OutputWidth(), dh = OutputHeight(), dpitch = (dw * 4 + 255) & ~255u;
         std::vector<uint8_t> full(size_t(dw) * dh * 4);

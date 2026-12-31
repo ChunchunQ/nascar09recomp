@@ -66,6 +66,7 @@ In `nascar09.toml` beside `nascar09.exe`, for example:
 ```toml
 nascar_fps = 60                      # 30 (as the console), 60, 120, 144, 165, 180, 240; race speed stays the same
 nascar_render = "auto"               # auto (from your screen), 720p, 1080p, 1440p, 4k
+nascar_wide = "full"                 # 21:9 and 32:9 screens: full (the whole screen) or 16:9 (black bars)
 nascar_msaa = 1                      # 1 (off), 2, 4, 8
 nascar_upscaler = "off"              # off, dlaa, dlss_quality, dlss_balanced, dlss_performance, fsr_native, fsr_quality, ...
 nascar_framegen = "off"              # off, dlss, fsr

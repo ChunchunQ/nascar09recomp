@@ -4,11 +4,13 @@
 // draw. Vblank interrupts run at 60 Hz. Phase 2 replaces drawing with a
 // native renderer hooked at the D3D level.
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <mutex>
 #include <algorithm>
 #include <atomic>
 #include <map>
+#include <tuple>
 #include <unordered_map>
 #include <deque>
 #include <chrono>
@@ -30,6 +32,7 @@ using Clock = std::chrono::steady_clock;
 #include "gpu/regs.h"
 #include "render/presenter.h"
 #include "gpu/renderer.h"
+#include "gpu/blend.h"
 #include "precise_sleep.h"
 
 extern HANDLE g_profiledWorker; // renderer.cpp
@@ -129,6 +132,22 @@ void RaiseInterrupt(uint32_t source, uint32_t cpu)
     g_gpu.interruptCv.notify_one();
 }
 
+// [vblankonwait] REGPU_VBLANK_ON_WAIT=1 (live; a port turns it on with driver::SetSwitch): a WAIT_REG_MEM on memory that
+// does not hold after a few microseconds asks the vblank thread for the next vblank at once instead of at its tick. A title
+// that presents on vblanks (present interval 1 or 2: the swap waits for a flag its vblank handler clears) stands still
+// until the next tick on top of our own frame cap, and a frame a little late loses a whole step. Off by default: only for
+// a title that keeps time by its clock; one that counts vblanks would run too fast.
+bool VblankOnWait()
+{
+    static LiveSwitch on("REGPU_VBLANK_ON_WAIT");
+    return on;
+}
+HANDLE VblankKickEvent()
+{
+    static const HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    return event;
+}
+
 // ---- Draw worker ---------------------------------------------------------------------
 // The command processor (this file's CommandProcessorLoop) parses the command stream and
 // keeps the guest's view (registers, read pointer, waits) current; draws are translated on
@@ -141,11 +160,13 @@ void RaiseInterrupt(uint32_t source, uint32_t cpu)
 // 5800X, 98-100 -> 106-108 fps once its main and render threads overlapped.
 namespace work
 {
-enum : uint32_t { kPad, kRegs, kShader, kDraw, kSwap, kWriteBack, kStore };
+enum : uint32_t { kPad, kRegs, kShader, kDraw, kSwap, kWriteBack, kStore, kQuery };
 constexpr uint64_t kWords = 16ull << 20; // 64 MB
 std::vector<uint32_t> g_ring(kWords);
 alignas(64) std::atomic<uint64_t> g_head{ 0 }; // written by the command processor
-alignas(64) std::atomic<uint64_t> g_tail{ 0 }; // written by the worker
+alignas(64) std::atomic<uint64_t> g_tail{ 0 }; // written by the worker: done up to here
+// [midframes] ... and free up to here: the same place, unless the frame is drawn again from its records (mid::).
+alignas(64) std::atomic<uint64_t> g_free{ 0 };
 std::vector<uint8_t> g_file(0x8000 * 4);       // the worker's register file (registers up to 0x7FFF)
 // Read when the command processor starts (a host may set REGPU_DRAW_THREAD before regpu::Start).
 bool g_enabled = false;
@@ -159,18 +180,18 @@ uint32_t* Begin(uint32_t type, uint32_t words)
     if ((head % kWords) + need > kWords) // does not fit before the end: pad to it
     {
         const uint64_t pad = kWords - head % kWords;
-        while (head + pad - g_tail.load(std::memory_order_acquire) > kWords)
-            g_tail.wait(g_tail.load(std::memory_order_acquire), std::memory_order_acquire);
+        while (head + pad - g_free.load(std::memory_order_acquire) > kWords)
+            g_free.wait(g_free.load(std::memory_order_acquire), std::memory_order_acquire);
         g_ring[head % kWords] = (kPad << 24) | uint32_t(pad - 1);
         head += pad;
         g_head.store(head, std::memory_order_release);
         g_head.notify_one();
     }
-    while (head + need - g_tail.load(std::memory_order_acquire) > kWords)
+    while (head + need - g_free.load(std::memory_order_acquire) > kWords)
     {
-        const uint64_t tail = g_tail.load(std::memory_order_acquire);
+        const uint64_t tail = g_free.load(std::memory_order_acquire);
         if (head + need - tail > kWords)
-            g_tail.wait(tail, std::memory_order_acquire);
+            g_free.wait(tail, std::memory_order_acquire);
     }
     uint32_t* p = &g_ring[head % kWords];
     p[0] = (type << 24) | words;
@@ -200,6 +221,45 @@ void Drain()
 
 bool Active() { return g_enabled && g_started.load(std::memory_order_relaxed); }
 
+// [threadquery] Occlusion queries with the draw thread: their begin and end go into the log and are recorded around their draws there; the answer
+// is the last finished one of the same query (address, place in the frame). Before, every query was answered "fully visible" with the draw thread:
+// a sun's glare shone through houses and walls (NFS Undercover). REGPU_NO_THREAD_OCCLUSION=1 (live): as before.
+std::mutex g_answersMutex;
+std::map<std::pair<uint32_t, uint32_t>, std::pair<uint32_t, uint32_t>> g_answers; // address, place: passed, total
+std::unordered_map<uint32_t, uint32_t> g_places;                                  // the command processor's: this frame's queries so far, by address
+
+void LogQuery(bool end, uint32_t address, uint32_t place)
+{
+    uint32_t* p = Begin(kQuery, 3);
+    p[0] = end, p[1] = address, p[2] = place;
+    End(3);
+}
+
+bool Answer(uint32_t& samples, uint32_t& total, uint32_t address, uint32_t place)
+{
+    std::lock_guard lock(g_answersMutex);
+    const auto it = g_answers.find({ address, place });
+    if (it == g_answers.end())
+        return false;
+    std::tie(samples, total) = it->second;
+    return true;
+}
+
+// On the draw thread.
+void Query(bool end, uint32_t address, uint32_t place)
+{
+    if (!end)
+    {
+        RendererOcclusionBegin();
+        return;
+    }
+    uint32_t samples = 0, total = 0;
+    if (!RendererOcclusionEnd(samples, total, address))
+        return;
+    std::lock_guard lock(g_answersMutex);
+    g_answers[{ address, place }] = { samples, total };
+}
+
 void LogRegs(uint32_t index, const uint32_t* valuesBE, uint32_t count)
 {
     uint32_t* p = Begin(kRegs, count + 1);
@@ -210,6 +270,7 @@ void LogRegs(uint32_t index, const uint32_t* valuesBE, uint32_t count)
 }
 
 void WriteBackNow(uint32_t address, uint32_t value);
+void NoteGpuWrite();
 namespace PendingWrites
 {
 void Add(uint64_t fence, uint32_t address, uint32_t value, bool raw = false);
@@ -301,10 +362,10 @@ uint32_t g_sinceSnap = 0; // draws logged since the last snapshot
 // A logged occlusion query is open (its begin is in the log): no snapshot until its end, so a piece
 // never starts inside it and the query's D3D begin and end land in the same piece's list.
 bool g_queryLogged = false;
-// The command processor's view: the shaders last loaded and the tile state.
+// The command processor's view: the shaders last loaded. (The tile state is the renderer's own on this thread,
+// moved on by RendererTrackTile for logged draws: [tilesurf].)
 std::vector<uint32_t> g_vs, g_ps;
 uint32_t g_vsAddress = 0, g_psAddress = 0;
-RendererTile g_tile;
 
 void TakeSnapshot()
 {
@@ -320,7 +381,7 @@ void TakeSnapshot()
     s.ps = g_ps;
     s.vsAddress = g_vsAddress;
     s.psAddress = g_psAddress;
-    s.tile = g_tile;
+    RendererGetTile(s.tile);
     RendererTrackNextTile(s.tile); // [nascarpiecetile] this thread (the command processor) saw the tile resolves
 }
 
@@ -645,9 +706,14 @@ void Flush()
             if (starts.empty() || best != starts.back())
                 starts.push_back(best);
         }
+        // [tilesurf] This thread takes pieces too: its tile state after the segment is the tracked one, not the
+        // state at the end of the piece it replayed last.
+        RendererTile cpTile;
+        RendererGetTile(cpTile);
         RendererRunPieces(uint32_t(starts.size()), [&](uint32_t i) {
             Replay(starts[i], i + 1 < starts.size() ? starts[i + 1] : g_snapCount);
         });
+        RendererSetTile(cpTile);
         // This thread's own draws continue with the shaders the stream has now.
         if (!g_vs.empty())
             FrameOnShaderLoad(ShaderType::Vertex, g_vs.data(), uint32_t(g_vs.size()), g_vsAddress);
@@ -747,6 +813,54 @@ static int CopyGuestReleased(uint32_t* dst, uint32_t address, uint32_t dwords, u
     return ok ? 2 : 0;
 }
 
+// Where memory the title released cannot be read: under Wine / Proton, and with REGPU_FORCE_COPY (the copy path
+// leaves it no-access on Windows too).
+static bool ReleasedMemoryFaults()
+{
+    static const bool on = [] {
+        HMODULE nt = GetModuleHandleW(L"ntdll.dll");
+        return (nt && GetProcAddress(nt, "wine_get_version") != nullptr) || getenv("REGPU_FORCE_COPY") != nullptr;
+    }();
+    return on;
+}
+
+// [deckconst] Data a packet points at (constants, microcode) that the title may have released before the command
+// processor gets to it: the console's GPU reads physical memory whatever the CPU's mapping says. FIFA 10 on a Steam
+// Deck crashed in LOAD_ALU_CONSTANT reading AF15C000 at the first menu (forum 563). Returns the memory itself where
+// it stays readable (Windows: no copy, no check), else a guarded copy that is good until this thread's next call;
+// nullptr when nothing can read it.
+static const uint32_t* ReadPacketData(uint32_t address, uint32_t dwords)
+{
+    const uint32_t* const memory = GuestPtr<uint32_t>(address);
+    if (!ReleasedMemoryFaults())
+        return memory;
+    static thread_local std::vector<uint32_t> copy;
+    copy.resize(dwords);
+    // The last 64 KB found released and the view that could read it: its next blocks do not fault first (250 ms).
+    static thread_local uint32_t releasedPage = ~0u, releasedView = 0;
+    static thread_local ULONGLONG releasedSince = 0;
+    if (address >> 16 == releasedPage && GetTickCount64() - releasedSince < 250
+        && CopyGuestGuarded(copy.data(), GuestPtr<uint32_t>(releasedView | (address & 0x1FFFFFFFu)), dwords))
+        return copy.data();
+    if (CopyGuestGuarded(copy.data(), memory, dwords))
+        return copy.data();
+    uint32_t via = 0;
+    int how = CopyGuestReleased(copy.data(), address, dwords, &via);
+    if (!how && CopyGuestGuarded(copy.data(), memory, dwords))
+        how = 3; // (readable again meanwhile: another thread touched the watched page at the same moment)
+    if (how == 1)
+    {
+        releasedPage = address >> 16;
+        releasedView = via & 0xE0000000u;
+        releasedSince = GetTickCount64();
+    }
+    static std::atomic<uint32_t> told{ 0 };
+    if (told++ < 8)
+        Log("gpu: packet data at %08X (%u dwords): released memory, %s", address, dwords,
+            how == 1 ? "read through another view" : how == 2 ? "opened read-only for the copy" : how == 3 ? "read at the second try" : "not readable, left out");
+    return how ? copy.data() : nullptr;
+}
+
 void SubmitShaderLoad(ShaderType type, const uint32_t* microcodeBE, uint32_t dwords, uint32_t guestAddress)
 {
     if (seg::Enabled())
@@ -824,8 +938,7 @@ void SubmitDraw(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
             seg::g_directDraws++;
             cpprof::Scope prof(cpprof::g_direct); // [nascarcpprof]
             cpprof::g_directs++;
-            FrameOnDraw(initiator, dmaBase, dmaSize);
-            RendererTrackTile(seg::g_tile);
+            FrameOnDraw(initiator, dmaBase, dmaSize); // (DrawImpl moves the tile state on itself)
             return;
         }
         if (!seg::g_open)
@@ -842,7 +955,7 @@ void SubmitDraw(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
                                 uint32_t(widenedRect[3]) };
         seg::Append(seg::kDraw, a, 8);
         seg::g_draws++;
-        RendererTrackTile(seg::g_tile);
+        RendererTrackTile(widen, widenedRect);
         return;
     }
     if (!work::Active())
@@ -857,6 +970,385 @@ void SubmitDraw(uint32_t initiator, uint32_t dmaBase, uint32_t dmaSize)
     work::End(3);
 }
 
+// ---- Pictures between the title's own ([midframes]) ------------------------------------
+// A title that moves everything one fixed step per picture (30 a second) can't simply run faster. Its picture is
+// drawn more often instead: every draw is known again from the last picture (shaders, vertex and index data, how
+// often it came up), and its shader constants (transforms, bones, the camera) are put part of the way between the
+// last picture's and this one's (gpu/blend.h). At 30 -> 60: half way as the title's draws come in, then the whole
+// way, drawn again from the draw thread's log and shown half a picture later. The title, its clock and its online
+// game see nothing of it. The price is the drawing for every picture shown, and up to one picture of the title's more delay.
+// Only with the draw thread (REGPU_DRAW_THREAD). regpu::SetPictureRate, or "env REGPU_PICTURE_RATE n" live.
+//
+// Vertices and indices the title makes anew for every picture (in its command segments, in dynamic buffers) lie in
+// memory it writes again once its fence has landed. Holding the fences back until the last step made the title wait
+// (24 pictures a second instead of 30), so that memory is copied (Keep) and the later steps read the copy.
+namespace mid
+{
+std::atomic<uint32_t> g_asked{ 0 };     // pictures a second (0: the title's own)
+constexpr uint32_t kBank = 512 * 16;    // both banks of float constants, as they lie in the register file
+
+struct Seen
+{
+    uint64_t exact = 0, loose = 0; // with and without the vertex data's address
+    uint64_t vs = 0, ps = 0;
+    int32_t before = -1;           // the same draw in the picture before
+};
+struct Picture
+{
+    std::vector<Seen> draws;
+    std::vector<uint8_t> constants; // kBank a draw
+    std::unordered_map<uint64_t, std::vector<uint32_t>> byKey;
+    void Clear() { draws.clear(); constants.clear(); byKey.clear(); }
+};
+struct Kept { uint32_t draw, reg, value; }; // reg ~0: the index buffer
+
+uint32_t g_steps = 0;          // of the picture being drawn: how many are made of it (0: off, the title's own goes out)
+// The memory the title's indirect buffers lie in (noted by the command processor): DrawPrimitiveUP keeps its vertices there.
+std::atomic<uint32_t> g_segments[2]{ { ~0u }, { 0 } };
+void NoteSegment(uint32_t physical, uint32_t bytes)
+{
+    physical &= 0x1FFFFFFF;
+    if (physical < g_segments[0].load(std::memory_order_relaxed))
+        g_segments[0].store(physical, std::memory_order_relaxed);
+    if (physical + bytes > g_segments[1].load(std::memory_order_relaxed))
+        g_segments[1].store(physical + bytes, std::memory_order_relaxed);
+}
+bool InSegment(uint32_t address)
+{
+    address &= 0x1FFFFFFF;
+    return address >= g_segments[0].load(std::memory_order_relaxed) && address < g_segments[1].load(std::memory_order_relaxed);
+}
+uint64_t g_from = 0;           // its first record
+std::vector<uint8_t> g_file;   // the registers at its start
+std::vector<uint32_t> g_code[2], g_startCode[2]; // the shaders loaded last / at its start
+uint32_t g_codeAt[2] = {}, g_startCodeAt[2] = {};
+Picture g_now, g_last, g_older;
+std::vector<float> g_ways;       // how far along the pictures made of this one lie, in order (0-1]
+std::unordered_map<uint64_t, uint32_t> g_count; // how often a key came up in this picture
+std::vector<Kept> g_kept;
+constexpr uint32_t kKeepBytes = 6u << 20, kKeepMost = 512u << 10; // a picture / a buffer
+uint32_t g_keep[3] = {}, g_keepAt = 0, g_keepUsed = 0;            // guest memory for the copies, a picture each
+Clock::time_point g_shown{};
+double g_period = 1.0 / 30;    // seconds between the title's pictures, smoothed
+double g_phase = 0;            // where the next picture lies, in the title's pictures after the last one's start
+double g_best = 1.0 / 30;      // ... at its fastest lately
+double g_idle = 0;             // seconds this thread had nothing to do since the title's last picture
+double g_spare = 0.5;          // ... as a part of the time, smoothed
+double g_cost = 0;             // seconds to draw one again, smoothed (with the waits for the host GPU)
+uint32_t g_most = 8;           // the most made of one, for what they cost
+uint32_t g_since = 0, g_wait = 60; // the title's pictures since that changed, and until one more is tried
+bool g_raised = false;
+bool g_cut = false;            // this picture shows another scene than the last
+uint32_t g_thrown = 0;
+struct Stats { uint32_t pictures = 0, made = 0, cuts = 0, draws = 0, exact = 0, loose = 0, moved = 0, jumped = 0, full = 0; uint64_t kept = 0; double late = 0, translate = 0; } g_stats;
+
+uint32_t g_rate = 0; // what was asked for, as of this picture's start
+
+// Pictures a second asked for (once a picture of the title's; the display is looked at once a second, and only when on).
+uint32_t Asked()
+{
+    static uint32_t n = 0, env = 0, refresh = 60;
+    static bool on = false;
+    if (n++ % 30 == 0)
+        env = getenv("REGPU_PICTURE_RATE") ? uint32_t(atoi(getenv("REGPU_PICTURE_RATE"))) : 0;
+    const uint32_t rate = env ? env : g_asked.load(std::memory_order_relaxed);
+    if (rate < 2)
+        return on = false, 0;
+    if (!on || n % 30 == 0)
+        refresh = PresenterWindowHz(); // (the window may be taken to another display)
+    on = true;
+    static LiveSwitch any("REGPU_RATE_OVER_DISPLAY"); // tests: drawn and shown all the same (presenter.cpp)
+    return GetSettings().vsync && !any ? std::min(rate, refresh) : rate; // (more than the display shows would only wait for it)
+}
+
+uint32_t KeepCopy(uint32_t physical, uint32_t bytes)
+{
+    if (!g_keep[g_keepAt])
+        g_keep[g_keepAt] = RegpuGuestAlloc(Heap::Physical, kKeepBytes, 4096);
+    const uint32_t at = (g_keepUsed + 31) & ~31u;
+    if (!g_keep[g_keepAt] || bytes > kKeepMost || at + bytes > kKeepBytes)
+    {
+        g_stats.full++;
+        return 0;
+    }
+    g_keepUsed = at + bytes;
+    g_stats.kept += bytes;
+    memcpy(GuestPtr<uint8_t>(g_keep[g_keepAt] + at), GuestPtr<uint8_t>(GpuPhysToGuest(physical)), bytes);
+    return (g_keep[g_keepAt] + at) & 0x1FFFFFFF;
+}
+
+// The draw's vertices and indices, for the later steps.
+void Keep(uint32_t index, const uint32_t* a)
+{
+    uint32_t streams[16];
+    const uint32_t n = RendererCurrentVertexFetches(streams, 16);
+    for (uint32_t i = 0; i < n; i++)
+    {
+        const uint32_t reg = gpureg::FetchConstants + streams[i] * 2, d0 = gpureg::Get(reg), bytes = ((gpureg::Get(reg + 1) >> 2) & 0xFFFFFF) * 4;
+        if (const uint32_t copy = bytes ? KeepCopy(d0 & 0x1FFFFFFC, bytes) : 0)
+            g_kept.push_back({ index, reg, copy | (d0 & 0xE0000003) });
+    }
+    if (((a[0] >> 6) & 3) == 0 && a[1]) // indices from memory
+        if (const uint32_t copy = KeepCopy(a[1] & 0x1FFFFFFF, (a[2] & 0xFFFFFF) * ((a[0] >> 11) & 1 ? 4 : 2)))
+            g_kept.push_back({ index, ~0u, copy });
+}
+
+// The constants of draw `index` at `t` of the way from the last picture's, into `bank`. False: they are as they were.
+bool Blend(uint32_t index, float t, uint8_t* bank)
+{
+    static blend::Memory memory;
+    const Seen& s = g_now.draws[index];
+    if (s.before < 0 || g_cut)
+        return false;
+    const int32_t older = g_last.draws[size_t(s.before)].before;
+    const blend::Result r = blend::All(&g_last.constants[size_t(s.before) * kBank], &g_now.constants[size_t(index) * kBank],
+        older >= 0 && size_t(older) < g_older.draws.size() ? &g_older.constants[size_t(older) * kBank] : nullptr, t, bank, memory,
+        regpu::GetHost().blendConstants, s.vs, s.ps);
+    g_stats.jumped += r.jumped;
+    g_stats.moved += r.moved ? 1 : 0;
+    // A cut: the view jumps, says the host. From here on the picture is the title's own (its fades and its exposure
+    // would be put between two scenes).
+    g_thrown += r.cut;
+    if (!g_cut && g_thrown >= 8)
+        g_cut = true, g_stats.cuts++;
+    return true;
+}
+
+// The next picture starts with the record at `at`: how many are made of it, and where they lie.
+void Start(uint64_t at)
+{
+    const uint32_t rate = g_rate = Asked();
+    double each = rate * g_period; // pictures made of one, on average
+    if (std::fabs(each - std::round(each)) < 0.04 * each)
+        each = std::round(each); // (59.94 for 60: an even beat with the title's own)
+    // What there is no time for is left out, before the title slows down: this thread draws the title's own picture too, and
+    // waits here for a host GPU that is behind, so a title held up by the drawing shows as no time to spare. One less at
+    // once (or when the title is behind its best pace), one more only when it fits, and later each time that it did not.
+    g_spare += (std::clamp(std::exchange(g_idle, 0.0) / g_period, 0.0, 1.0) - g_spare) * 0.12;
+    g_since++;
+    g_best = std::min(g_best * 1.0003, g_period);
+    const uint32_t wanted = uint32_t(std::ceil(each - 0.01));
+    if (rate >= 2 && g_since >= 15 && g_most > 1 && (g_spare < (g_most > 2 ? 0.22 : 0.12) || (g_most > 2 && g_spare < 0.4 && g_period > g_best * 1.06) || (g_steps > 1 && g_cost * (g_steps - 1) > 0.75 * g_best)))
+    {
+        g_wait = g_raised ? std::min(g_wait * 2, 300u) : g_wait;
+        g_most = std::max(std::min(g_most, wanted), 2u) - 1;
+        g_since = 0, g_raised = false;
+    }
+    else if (rate >= 2 && g_since >= g_wait && g_most < 9 && g_most < wanted && g_spare - g_cost / g_period > 0.32)
+    {
+        g_most++;
+        g_since = 0, g_raised = true;
+    }
+    else if (g_raised && g_since > 600)
+        g_wait = 60, g_raised = false; // (it held)
+    if (!g_steps)
+        g_cost *= 0.98; // (nothing to measure: what it cost under load is forgotten)
+    each = std::min(each, double(g_most));
+    std::swap(g_older, g_last);
+    std::swap(g_last, g_now);
+    g_now.Clear();
+    g_count.clear();
+    g_ways.clear();
+    g_cut = false;
+    g_thrown = 0;
+    if (rate < 2 || each < 1.2)
+    {
+        g_steps = 0;
+        g_phase = 0;
+        g_last.Clear();
+        g_older.Clear();
+        return;
+    }
+    const double between = 1.0 / each;
+    if (g_phase <= 0 || g_phase > 1 || each == std::round(each))
+        g_phase = between;
+    for (; g_phase < 1 + between * 0.01; g_phase += between)
+        g_ways.push_back(float(std::min(g_phase, 1.0)));
+    g_phase -= 1;
+    g_steps = uint32_t(g_ways.size());
+    g_kept.clear();
+    g_keepAt = (g_keepAt + 1) % 3;
+    g_keepUsed = 0;
+    g_from = at;
+    g_file = work::g_file;
+    for (int i = 0; i < 2; i++)
+        g_startCode[i] = g_code[i], g_startCodeAt[i] = g_codeAt[i];
+}
+
+void Shader(const uint32_t* a, uint32_t)
+{
+    if (a[0] > 1 || (!g_steps && g_rate < 2))
+        return;
+    g_code[a[0]].assign(a + 3, a + 3 + a[2]);
+    g_codeAt[a[0]] = a[1];
+}
+
+// A draw of the picture as the title sends it: noted for the next picture, drawn at the first step.
+void Draw(const uint32_t* a)
+{
+    uint8_t* const bank = work::g_file.data() + size_t(gpureg::AluConstants) * 4;
+    const uint32_t index = uint32_t(g_now.draws.size());
+    const size_t at = g_now.constants.size();
+    g_now.constants.resize(at + kBank);
+    memcpy(&g_now.constants[at], bank, kBank);
+    Seen s;
+    uint64_t vs, ps;
+    RendererCurrentShaders(vs, ps);
+    s.vs = vs, s.ps = ps;
+    // D3D9 puts vertex stream 0 into fetch constant 95.
+    s.loose = (vs * 0x9E3779B97F4A7C15ull ^ ps) * 0xFF51AFD7ED558CCDull ^ a[0];
+    s.exact = ((s.loose ^ (uint64_t(a[1]) << 20)) * 0xC2B2AE3D27D4EB4Full) ^ gpureg::Get(gpureg::FetchConstants + 95 * 2);
+    auto find = [&](uint64_t key) -> int32_t {
+        const uint32_t n = g_count[key]++;
+        const auto it = g_last.byKey.find(key);
+        return it != g_last.byKey.end() && n < it->second.size() ? int32_t(it->second[n]) : -1;
+    };
+    const int32_t exact = find(s.exact);
+    s.before = exact;
+    const int32_t loose = find(s.loose);
+    if (s.before >= 0)
+        g_stats.exact++;
+    else if (loose >= 0)
+        s.before = loose, g_stats.loose++;
+    g_now.byKey[s.exact].push_back(index);
+    g_now.byKey[s.loose].push_back(index);
+    g_now.draws.push_back(s);
+    g_stats.draws++;
+    if (exact < 0 || InSegment(gpureg::Get(gpureg::FetchConstants + 95 * 2)))
+        Keep(index, a);
+    const bool changed = g_ways[0] < 1.0f && Blend(index, g_ways[0], bank);
+    FrameOnDraw(a[0], a[1], a[2]);
+    if (changed)
+        memcpy(bank, &g_now.constants[at], kBank);
+}
+
+// Draws the picture again, records [g_from, end), at `t` of the way (1: the title's own picture).
+void Again(uint64_t end, float t)
+{
+    static std::vector<uint8_t> file;
+    file = g_file;
+    uint8_t* const saved = gpureg::t_file;
+    gpureg::t_file = file.data();
+    uint8_t* const bank = file.data() + size_t(gpureg::AluConstants) * 4;
+    for (int i = 0; i < 2; i++)
+        if (!g_startCode[i].empty())
+            FrameOnShaderLoad(ShaderType(i), g_startCode[i].data(), uint32_t(g_startCode[i].size()), g_startCodeAt[i]);
+    uint32_t index = 0;
+    size_t kept = 0;
+    for (uint64_t at = g_from; at < end;)
+    {
+        const uint32_t* p = &work::g_ring[at % work::kWords];
+        const uint32_t type = p[0] >> 24, words = p[0] & 0xFFFFFF;
+        const uint32_t* a = p + 1;
+        if (type == work::kRegs)
+            memcpy(file.data() + size_t(a[0]) * 4, a + 1, size_t(words - 1) * 4);
+        else if (type == work::kShader)
+            FrameOnShaderLoad(ShaderType(a[0]), a + 3, a[2], a[1]);
+        else if (type == work::kDraw)
+        {
+            const bool changed = t < 1.0f && Blend(index, t, bank);
+            uint32_t indices = a[1];
+            thread_local std::vector<std::pair<uint32_t, uint32_t>> back;
+            back.clear();
+            for (; kept < g_kept.size() && g_kept[kept].draw == index; kept++)
+            {
+                const Kept& k = g_kept[kept];
+                if (k.reg == ~0u)
+                {
+                    indices = k.value;
+                    continue;
+                }
+                uint32_t* const w = reinterpret_cast<uint32_t*>(file.data()) + k.reg;
+                back.push_back({ k.reg, *w });
+                *w = __builtin_bswap32(k.value);
+            }
+            FrameOnDraw(a[0], indices, a[2]);
+            for (const auto& [reg, value] : back)
+                reinterpret_cast<uint32_t*>(file.data())[reg] = value;
+            if (changed)
+                memcpy(bank, &g_now.constants[size_t(index) * kBank], kBank);
+            index++;
+        }
+        at += uint64_t(words) + 1;
+    }
+    gpureg::t_file = saved;
+}
+
+// The title's swap (its record ends at `end`): the pictures made of its picture, each to the screen at its time.
+void Swap(uint64_t frame, uint32_t frontBuffer, uint64_t end)
+{
+    const auto now = Clock::now();
+    static Clock::time_point lastSwap{};
+    const double since = std::chrono::duration<double>(now - lastSwap).count();
+    lastSwap = now;
+    if (since < 0.2)
+        g_period += (std::clamp(since, g_period * 0.5, g_period * 2) - g_period) * 0.05;
+    auto after = [](double seconds) { return std::chrono::duration_cast<Clock::duration>(std::chrono::duration<double>(seconds)); };
+    // g_shown: when the way of this picture begins (the last one's end). An even beat of its own: moved when the title
+    // comes late, drawn in slowly when there is time to spare. Each picture is drawn at once and shown at its time by
+    // the presenter: this thread's next records hold fences the title waits for.
+    g_shown += after(g_period);
+    const double spare = std::chrono::duration<double>(g_shown + after(g_ways[0] * g_period) - now).count();
+    if (spare < 0 || spare > g_period * 1.5)
+    {
+        g_stats.late += spare < 0 && spare > -1 ? -spare * 1000.0 : 0;
+        g_shown = now - after(g_ways[0] * g_period);
+    }
+    else
+        g_shown -= after(spare * 0.03);
+    for (uint32_t k = 0; k < g_steps; k++)
+    {
+        const auto t0 = Clock::now();
+        if (k)
+            Again(end, g_ways[k]);
+        PresenterDue(g_shown + after(g_ways[k] * g_period));
+        FrameOnSwap(frame, frontBuffer);
+        PresenterDue({}); // (a picture that was not shown)
+        if (k)
+        {
+            const double cost = std::chrono::duration<double>(Clock::now() - t0).count();
+            g_cost = g_cost ? g_cost + (std::min(cost, g_period) - g_cost) * 0.06 : cost;
+            g_stats.translate += cost * 1000.0;
+        }
+    }
+    g_stats.made += g_steps;
+    g_stats.pictures++;
+    // REGPU_DUMP_STEPS=1 (live): this picture's and the last one's draws and constants into steps_<n>.bin, once a flip.
+    static LiveSwitch dump("REGPU_DUMP_STEPS");
+    static bool dumped = false;
+    if (!dump)
+        dumped = false;
+    else if (!dumped && !g_last.draws.empty())
+    {
+        dumped = true;
+        static int n = 0;
+        char name[32];
+        snprintf(name, sizeof(name), "steps_%d.bin", n++);
+        if (FILE* f = fopen(name, "wb"))
+        {
+            for (const Picture* q : { &g_last, &g_now })
+            {
+                const uint32_t draws = uint32_t(q->draws.size()), size = sizeof(Seen);
+                fwrite(&draws, 4, 1, f);
+                fwrite(&size, 4, 1, f);
+                fwrite(q->draws.data(), size, draws, f);
+                fwrite(q->constants.data(), 1, q->constants.size(), f);
+            }
+            fclose(f);
+        }
+    }
+    if (static LiveSwitch trace("REGPU_TRACE_STEPS"); trace && g_stats.pictures >= 150)
+    {
+        const double n = g_stats.pictures;
+        Log("midframes: %.2f made of a picture (at most %u, %.0f %% to spare), period %.2f ms; a picture: %.0f draws, %.0f known, %.0f known without their address, %.0f blended, "
+            "%.1f constants jumped, drawn again in %.2f ms, %.2f ms late; %.0f KB of vertices kept, %u did not fit; %u cuts", g_stats.made / n, g_most, g_spare * 100.0, g_period * 1000.0,
+            g_stats.draws / n, g_stats.exact / n, g_stats.loose / n, g_stats.moved / n, g_stats.jumped / n, g_stats.translate / n, g_stats.late / n,
+            double(g_stats.kept) / 1024.0 / n, g_stats.full, g_stats.cuts);
+        g_stats = {};
+    }
+}
+}
+
 void WorkerLoop()
 {
     SetThreadDescription(GetCurrentThread(), L"gpu draw worker");
@@ -864,12 +1356,18 @@ void WorkerLoop()
     if (!g_profiledWorker)
         DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &g_profiledWorker, 0, FALSE, DUPLICATE_SAME_ACCESS);
     gpureg::t_file = work::g_file.data();
+    mid::Start(work::g_tail.load(std::memory_order_relaxed));
     for (;;)
     {
         uint64_t tail = work::g_tail.load(std::memory_order_relaxed);
         uint64_t head;
+        if ((head = work::g_head.load(std::memory_order_acquire)) == tail)
+        {
+            const auto t0 = Clock::now();
         while ((head = work::g_head.load(std::memory_order_acquire)) == tail)
             work::g_head.wait(head, std::memory_order_acquire);
+            mid::g_idle += std::chrono::duration<double>(Clock::now() - t0).count();
+        }
         // Everything published so far, then let the command processor know.
         while (tail != head)
         {
@@ -882,19 +1380,39 @@ void WorkerLoop()
                 memcpy(work::g_file.data() + a[0] * 4, a + 1, size_t(words - 1) * 4);
                 break;
             case work::kShader:
+                mid::Shader(a, words);
                 FrameOnShaderLoad(ShaderType(a[0]), a + 3, a[2], a[1]);
                 break;
             case work::kDraw:
+                if (mid::g_steps)
+                    mid::Draw(a);
+                else
                 FrameOnDraw(a[0], a[1], a[2]);
                 break;
             case work::kSwap:
+                if (mid::g_steps)
+                    mid::Swap(uint64_t(a[0]) | uint64_t(a[1]) << 32, a[2], tail);
+                else
                 FrameOnSwap(uint64_t(a[0]) | uint64_t(a[1]) << 32, a[2]);
+                mid::Start(tail + words + 1);
                 break;
             case work::kWriteBack:
-                PendingWrites::Add(RendererFenceSubmit(), a[0], a[1]); // after the host GPU, as on the command processor
+            {
+                // [workerfence] With early fences (RendererEarlyFences) the fence lands now here too, as on the
+                // command processor's own path (WriteBack): queued behind the host GPU, it held every later
+                // scratch write-back and interrupt (fence order) and the title's frame waited for the host GPU
+                // (BF:BC 28 Nov, SP_03: the CP 35% waiting on mem 1FCA5002, 42 -> 60 fps). REGPU_WORKER_TRUE_FENCES=1:
+                // after the host GPU, as before (A/B).
+                static LiveSwitch trueFences("REGPU_WORKER_TRUE_FENCES");
+                const uint64_t fence = RendererFenceSubmit();
+                PendingWrites::Add(RendererEarlyFences() && !trueFences ? 0 : fence, a[0], a[1]);
                 break;
+            }
             case work::kStore:
                 OrderedStore(a[0], a[1]);
+                break;
+            case work::kQuery:
+                work::Query(a[0] != 0, a[1], a[2]);
                 break;
             default:
                 break;
@@ -906,10 +1424,14 @@ void WorkerLoop()
             {
                 work::g_tail.store(tail, std::memory_order_release);
                 work::g_tail.notify_all();
+                work::g_free.store(mid::g_steps ? mid::g_from : tail, std::memory_order_release);
+                work::g_free.notify_all();
             }
         }
         work::g_tail.store(tail, std::memory_order_release);
         work::g_tail.notify_all();
+        work::g_free.store(mid::g_steps ? mid::g_from : tail, std::memory_order_release);
+        work::g_free.notify_all();
     }
 }
 
@@ -963,9 +1485,22 @@ uint32_t GpuSwap(uint32_t value, uint32_t endian)
     }
 }
 
+// [fencewait] D3D waits for a fence or for the read pointer in a loop that never sleeps (db16cyc on the console, nothing on a
+// PC): the title's render thread then burns a whole core while it waits for us. Every write of ours the title may wait for
+// moves this count and wakes the threads in driver::WaitForGpuWrite, which a port's hook in that loop calls.
+std::atomic<uint32_t> g_gpuWrites{ 0 }, g_gpuWriteWaiters{ 0 };
+std::atomic<uint32_t> g_cpIdle{ 0 }; // [cmdwait] times the command processor found nothing left to read
+void NoteGpuWrite()
+{
+    g_gpuWrites.fetch_add(1); // seq_cst: before the look at the waiters
+    if (g_gpuWriteWaiters.load())
+        WakeByAddressAll(&g_gpuWrites);
+}
+
 void WriteBackNow(uint32_t address, uint32_t value)
 {
     *GuestPtr<uint32_t>(PhysToGuest(address & ~3u)) = GpuSwap(value, address);
+    NoteGpuWrite();
 }
 
 // Fence writes waiting for the host GPU to reach the draws before them, written in order by
@@ -994,7 +1529,7 @@ void Main()
         RendererFenceWait(w.fence, event);
         RendererFinishFencedWritebacks(w.fence); // resolve write-backs before the fence
         if (w.raw)
-            StoreBE32(w.address, w.value);
+            StoreBE32(w.address, w.value), NoteGpuWrite();
         else
             WriteBackNow(w.address, w.value);
         lock.lock();
@@ -1009,7 +1544,7 @@ void Add(uint64_t fence, uint32_t address, uint32_t value, bool raw)
     if (!fence && g_queue.empty())
     {
         if (raw)
-            StoreBE32(address, value);
+            StoreBE32(address, value), NoteGpuWrite();
         else
             WriteBackNow(address, value);
         return;
@@ -1047,7 +1582,7 @@ void OrderedStore(uint32_t address, uint32_t value)
     if (!NoFenceOrder())
         PendingWrites::Add(0, address, value, true);
     else
-        StoreBE32(address, value);
+        StoreBE32(address, value), NoteGpuWrite();
 }
 
 // Memory writes from the command stream (fences): after the draws before them.
@@ -1183,20 +1718,20 @@ void WriteRegister(uint32_t index, uint32_t value)
 
 // Bulk register writes from big-endian guest data (constant loads, register runs): the
 // register file is big-endian too, so a run clear of the scratch registers is a copy.
-void WriteRegisters(uint32_t index, uint32_t source, uint32_t count)
+void WriteRegisters(uint32_t index, const uint32_t* source, uint32_t count)
 {
     const bool lut = index <= DC_LUT_30_COLOR && index + count > DC_LUT_RW_INDEX;
     if (!lut && (index + count <= SCRATCH_REG0 || index >= SCRATCH_REG0 + 8))
     {
-        memcpy(gpureg::LiveFile() + index * 4, GuestPtr<uint8_t>(source), size_t(count) * 4);
+        memcpy(gpureg::LiveFile() + index * 4, source, size_t(count) * 4);
         if (seg::g_open)
-            seg::Append(seg::kRegs, &index, 1, GuestPtr<uint32_t>(source), count);
+            seg::Append(seg::kRegs, &index, 1, source, count);
         if (work::Active())
-            work::LogRegs(index, GuestPtr<uint32_t>(source), count);
+            work::LogRegs(index, source, count);
         return;
     }
     for (uint32_t i = 0; i < count; i++)
-        WriteRegister(index + i, LoadBE32(source + i * 4));
+        WriteRegister(index + i, __builtin_bswap32(source[i]));
 }
 
 // (At namespace scope: a function-local static checks its initialisation guard on every packet.)
@@ -1221,7 +1756,7 @@ uint32_t ExecutePacket(uint32_t ptr)
             for (uint32_t i = 0; i < count; i++)
                 WriteRegister(base, LoadBE32(ptr + 4 + i * 4));
         else
-            WriteRegisters(base, ptr + 4, count);
+            WriteRegisters(base, GuestPtr<uint32_t>(ptr + 4), count);
         return 1 + count;
     }
     case 1: // type 1: two register writes
@@ -1335,6 +1870,8 @@ uint32_t ExecutePacket(uint32_t ptr)
             // first tile drew there.)
             const bool outer = g_gpu.inReplay;
             g_gpu.inReplay = outer || replay;
+            if (work::Active())
+                mid::NoteSegment(arg(0) & ~3u, (arg(1) & 0xFFFFF) * 4);
             ExecuteBuffer(PhysToGuest(arg(0) & ~3u), arg(1) & 0xFFFFF);
             g_gpu.inReplay = outer;
         }
@@ -1371,13 +1908,19 @@ uint32_t ExecutePacket(uint32_t ptr)
         auto* c = GuestPtr<uint32_t>(counts);
         const uint32_t finished = __builtin_bswap32(0xFFFFFEED);
         // Layout (little-endian dwords): Total A/B, ZFail A/B, ZPass A/B, StencilFail A/B.
-        const bool end = (c[4] == finished && c[5] == finished) || (c[2] == finished && c[3] == finished);
+        // [zpdpair] A query in a tiled frame is one begin and end per tile, and D3D marks only the last tile's end. The other ends were taken for
+        // begins: the query stayed open over the rest of the tile and its samples were lost (NFS Undercover's sun: hidden for ever). Its counters lie
+        // in pairs, the end's 0x20 in front of the begin's. REGPU_NO_ZPD_PAIRS=1 (live): the mark only, as before.
+        static LiveSwitch noPairs("REGPU_NO_ZPD_PAIRS");
+        static uint32_t open = 0; // where the open query's begin wrote
+        const bool end = (c[4] == finished && c[5] == finished) || (c[2] == finished && c[3] == finished) || (open && counts + 0x20 == open && !noPairs);
+        open = end ? 0 : counts;
         static int logged = 0;
         static LiveSwitch traceZpd("REGPU_TRACE_ZPD"); // (a getenv per query was ~1% of the command processor)
         if (logged < 12 && traceZpd)
         {
             logged++;
-            Log("zpd: %08X %08X %08X %08X %08X %08X %08X %08X%s", c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], end ? " (end)" : "");
+            Log("zpd: at %08X: %08X %08X %08X %08X %08X %08X %08X %08X%s", counts, c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], end ? " (end)" : "");
         }
         // Real counts when draws are recorded here in stream order: the sun flare fades behind trees,
         // and lamp flares hide behind cars and walls. With draw workers the open segment is translated
@@ -1390,7 +1933,15 @@ uint32_t ExecutePacket(uint32_t ptr)
         // by whichever thread replays them, and is answered here; one outside keeps its draws on this
         // thread until its end. REGPU_NO_LOGGED_QUERIES=1: every query flushes the segment (A/B).
         static LiveSwitch noLogged("REGPU_NO_LOGGED_QUERIES");
-        if (real && seg::Enabled() && !end)
+        static LiveSwitch noThreadQueries("REGPU_NO_THREAD_OCCLUSION");
+        if (!fake && !noThreadQueries && work::Active())
+        {
+            const uint32_t place = end ? work::g_places[counts]++ : 0;
+            work::LogQuery(end, counts, place);
+            if (end && !work::Answer(samples, total, counts, place))
+                samples = total = 1000; // no result yet
+        }
+        else if (real && seg::Enabled() && !end)
         {
             if (seg::g_open && !noLogged)
             {
@@ -1482,8 +2033,13 @@ uint32_t ExecutePacket(uint32_t ptr)
             seg::Flush();
         // A memory poll may wait for a fence the worker writes: let it catch up, unless the
         // condition already holds (most waits are for values the title set).
+        // ([vblankonwait]: asked for before the drain, so the handler runs while the draws catch up.)
         if ((info & 0x10) && !WaitCompare(info & 7, ReadBack(arg(1)) & arg(3), arg(2)))
+        {
+            if (VblankOnWait())
+                SetEvent(VblankKickEvent());
             work::Drain();
+        }
         g_gpu.waitingOn = arg(1);
         g_gpu.waitingRef = arg(2);
         g_gpu.waitingInfo = info;
@@ -1491,12 +2047,18 @@ uint32_t ExecutePacket(uint32_t ptr)
         // spin, then yield, then sleep.
         const auto start = Clock::now();
         static const int spinMs = getenv("REGPU_CP_SPIN_MS") ? atoi(getenv("REGPU_CP_SPIN_MS")) : 100;
+        int kicks = 0; // [vblankonwait] a swap at interval 2 needs two; four at most, the wait may be for something else
         for (int tries = 0;; tries++)
         {
             const uint32_t value = (info & 0x10) ? ReadBack(arg(1)) : Reg(arg(1));
             if (WaitCompare(info & 7, value & arg(3), arg(2)))
                 break;
             const auto waited = Clock::now() - start;
+            if ((info & 0x10) && kicks < 4 && waited > std::chrono::microseconds(5 + 50 * kicks) && VblankOnWait())
+            {
+                kicks++;
+                SetEvent(VblankKickEvent());
+            }
             if (waited > std::chrono::seconds(2))
             {
                 LOG_ONCE("gpu: WAIT_REG_MEM on %08X never satisfied; continuing", arg(1));
@@ -1589,7 +2151,7 @@ uint32_t ExecutePacket(uint32_t ptr)
             const uint32_t type = (arg(0) >> 16) & 0xFF;
             index = (arg(0) & 0x7FF) + (type < 5 ? bases[type] : 0);
         }
-        WriteRegisters(index, data + 4, count - 1);
+        WriteRegisters(index, GuestPtr<uint32_t>(data + 4), count - 1);
         break;
     }
     case 0x2F: // LOAD_ALU_CONSTANT: address, offset/type, size (dwords)
@@ -1599,7 +2161,8 @@ uint32_t ExecutePacket(uint32_t ptr)
         const uint32_t type = (arg(1) >> 16) & 0xFF;
         const uint32_t index = (arg(1) & 0x7FF) + (type < 5 ? bases[type] : 0);
         const uint32_t size = arg(2) & 0xFFF;
-        WriteRegisters(index, source, size);
+        if (const uint32_t* const constants = ReadPacketData(source, size)) // [deckconst]
+            WriteRegisters(index, constants, size);
         break;
     }
     case 0x27: // IM_LOAD: type|address, start/size
@@ -1614,10 +2177,7 @@ uint32_t ExecutePacket(uint32_t ptr)
         static thread_local std::vector<uint32_t> padded;
         // (also with REGPU_FORCE_COPY: the copy path leaves the released microcode page no-access on Windows too,
         // and the PC crashed reading BF3DF000 at the first intro, 30 Nov)
-        static const bool wine = [] {
-            HMODULE nt = GetModuleHandleW(L"ntdll.dll");
-            return (nt && GetProcAddress(nt, "wine_get_version") != nullptr) || getenv("REGPU_FORCE_COPY") != nullptr;
-        }();
+        static const bool wine = ReleasedMemoryFaults();
         uint32_t ok = dwords;
         if (wine)
         {
@@ -1796,8 +2356,9 @@ void LookaheadBuffer(uint32_t address, uint32_t dwords, int depth, LookState& st
             const uint32_t type = (arg(1) >> 16) & 0xFF;
             const uint32_t index = (arg(1) & 0x7FF) + (type < 5 ? bases[type] : 0);
             const uint32_t size = arg(2) & 0xFFF;
+            if (const uint32_t* const constants = ReadPacketData(source, size)) // [deckconst]
             for (uint32_t i = 0; i < size; i++)
-                ShadowWrite(index + i, LoadBE32(source + i * 4));
+                    ShadowWrite(index + i, __builtin_bswap32(constants[i]));
             break;
         }
         case 0x27:
@@ -1805,7 +2366,8 @@ void LookaheadBuffer(uint32_t address, uint32_t dwords, int depth, LookState& st
             const uint32_t addr = GpuPhysToGuest(arg(0) & ~3u);
             const uint32_t dwords2 = arg(1) & 0xFFFF;
             if (dwords2 && dwords2 <= 0x10000)
-                RendererPredictShader(arg(0) & 3, GuestPtr<uint32_t>(addr), dwords2);
+                if (const uint32_t* const code = ReadPacketData(addr, dwords2)) // [deckconst]
+                    RendererPredictShader(arg(0) & 3, code, dwords2);
             break;
         }
         case 0x2B:
@@ -1929,6 +2491,7 @@ void CommandProcessorLoop(PPCContext& ctx)
         if (g_gpu.rptr == wptr)
         {
             seg::Flush(); // nothing more queued: translate what there is
+            g_cpIdle.fetch_add(1); // [cmdwait]
             if (perf && !idle)
             {
                 idle = true;
@@ -2030,7 +2593,23 @@ void VblankLoop()
         const int64_t hostUs = g_vblankUs.load(std::memory_order_relaxed);
         next += std::chrono::microseconds(hostUs ? hostUs : defaultUs);
         static LiveSwitch coarse("REGPU_COARSE_SLEEP"); // A/B: the old 1 ms sleeps
-        if (coarse)
+        if (VblankOnWait())
+        {
+            // [vblankonwait] the tick or the command processor's wish, whichever comes first; after a wish the next tick
+            // is a full period away.
+            thread_local HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, 0x2 /* high resolution */, TIMER_ALL_ACCESS);
+            const auto left = std::chrono::duration_cast<std::chrono::microseconds>(next - Clock::now()).count();
+            if (left > 0 && timer)
+            {
+                LARGE_INTEGER due;
+                due.QuadPart = -int64_t(left) * 10;
+                SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE);
+                const HANDLE handles[2] = { timer, VblankKickEvent() };
+                if (WaitForMultipleObjects(2, handles, FALSE, 1000) == WAIT_OBJECT_0 + 1)
+                    next = Clock::now();
+            }
+        }
+        else if (coarse)
             std::this_thread::sleep_until(next);
         else
             PreciseSleepUntil(next, 200);
@@ -2091,9 +2670,9 @@ void PresentSwap(uint64_t frame, uint32_t frontBuffer)
 {
     seg::Flush();
     seg::EndFrame();
-    seg::g_tile = RendererTile{};
     if (work::Active())
     {
+        work::g_places.clear();
         uint32_t* p = work::Begin(work::kSwap, 3);
         p[0] = uint32_t(frame);
         p[1] = uint32_t(frame >> 32);
@@ -2180,6 +2759,8 @@ void PaceSwap(uint64_t frame)
 }
 }
 
+void regpu::SetPictureRate(uint32_t fps) { mid::g_asked.store(fps, std::memory_order_relaxed); }
+
 void regpu::SetFrameLimit(uint32_t maxFps, bool vsync)
 {
     Settings& s = GetSettings();
@@ -2218,6 +2799,39 @@ void regpu::driver::EnableReadPointerWriteBack(uint32_t ptr, uint32_t blockSizeL
 {
     g_gpu.rptrWriteback = PhysToGuest(ptr & 0x1FFFFFFF);
     Log("gpu: rptr writeback at %08X (from %08X), block log2 %u", g_gpu.rptrWriteback.load(), ptr, blockSizeLog2);
+}
+
+void regpu::driver::WaitForGpuWrite(const volatile uint32_t* word, uint32_t raw, uint32_t ms)
+{
+    // A short look first: at high frame rates the write is often only microseconds away, less than a wake-up costs.
+    const auto until = Clock::now() + std::chrono::microseconds(20);
+    do
+    {
+        for (int i = 0; i < 16; i++)
+            _mm_pause();
+        if (*word != raw)
+            return;
+    } while (Clock::now() < until);
+    const uint32_t seen = g_gpuWrites.load();
+    if (*word != raw)
+        return;
+    g_gpuWriteWaiters.fetch_add(1);
+    WaitOnAddress(&g_gpuWrites, const_cast<uint32_t*>(&seen), sizeof(seen), ms);
+    g_gpuWriteWaiters.fetch_sub(1);
+}
+
+bool regpu::driver::WaitForCommands(uint32_t ms)
+{
+    // Two turns: the first may have looked at the ring just before the title's last command.
+    const uint32_t from = g_cpIdle.load();
+    const auto until = Clock::now() + std::chrono::milliseconds(ms);
+    while (g_cpIdle.load() - from < 2)
+    {
+        if (Clock::now() >= until)
+            return false;
+        Sleep(0);
+    }
+    return true;
 }
 
 void regpu::driver::SetSwitch(const char* name, bool on)

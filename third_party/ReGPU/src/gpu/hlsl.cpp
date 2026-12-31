@@ -3,6 +3,8 @@
 #include <cmath>
 #include "gpu/hlsl.h"
 #include "live_switch.h"
+#include "log.h"
+#include "render/presenter.h"
 
 #include <cstdio>
 
@@ -71,8 +73,28 @@ struct VSOut
     float2 pcoord : TEXCOORD16; // point sprite coordinate
 };
 
+// [intelswap] Intel's Direct3D driver (UHD Graphics, Arc; December 2026) draws the plain form below wrong: its compiler
+// finds the byte swap in it, however the shifts and masks are written, makes one instruction of it, and the result's low
+// half then comes from the value's low half instead of its high one. Letters stand a few pixels off, blue turns red, 3D scenes
+// fall apart (Euro 2008 forum 572 and 343, NASCAR 09 forum 539; drawn the same here with that mistake put in by hand).
+// Written as a sum of products with factors the compiler cannot know (vdepth.yz = 256, 65536) it stays what it says.
+#ifdef REGPU_SAFE_SWAP
+uint SwapHalf(uint v) { return (v & 0xFFu) * uint(vdepth.y) + ((v >> 8) & 0xFFu); }
+#endif
+
 uint Swap(uint v, uint e)
 {
+#ifdef REGPU_SAFE_SWAP
+    const uint k8 = uint(vdepth.y), k16 = uint(vdepth.z);
+    const uint low = (v & 0xFFu) * k8 + ((v >> 8) & 0xFFu), high = ((v >> 16) & 0xFFu) * k8 + (v >> 24); // each half's bytes swapped
+    if (e == 1) return high * k16 + low;
+    if (e == 2) return low * k16 + high;
+    if (e == 3) return (v & 0xFFFFu) * k16 + (v >> 16);
+    return v;
+#endif
+#ifdef REGPU_TEST_SWAP // tests: Intel's mistake on any card (REGPU_TEST_SWAP=1): the low half read where the high one is meant
+    if (e == 2) return (v << 24) | ((v << 8) & 0xFF0000u) | (v & 0xFFFFu);
+#endif
     if (e == 1) return ((v & 0x00FF00FFu) << 8) | ((v >> 8) & 0x00FF00FFu);
     if (e == 2) return (v >> 24) | ((v >> 8) & 0xFF00u) | ((v << 8) & 0xFF0000u) | (v << 24);
     if (e == 3) return (v << 16) | (v >> 16);
@@ -329,6 +351,9 @@ float4 TFetchRaw(uint slot, float3 coord, bool denorm, bool vertexStage, float b
     // the edge texels' centres; the sampler wraps.
     if ((tinfo[slot].x >> 18) & 1u) uv.x = clamp(uv.x, 0.5 / texelSize.x, 1.0 - 0.5 / texelSize.x);
     if ((tinfo[slot].x >> 19) & 1u) uv.y = clamp(uv.y, 0.5 / texelSize.y, 1.0 - 0.5 / texelSize.y);
+#ifndef REGPU_NO_POINT_ROUNDING // [pointround] a point fetch on the border of two texels: the console takes the next one, a PC card either
+    if ((FetchMode(tinfo[slot].x & 3u) & 2u) != 0u) uv += (1.0 / 512.0) / texelSize;
+#endif
     if (tbias[slot].z > 0.0) uv *= tbias[slot].zw; // declared image inside a wider resolved texture (renderer.cpp)
     uint mode = FetchMode(tinfo[slot].x & 3u);
     // Vertex shaders read data tables this way (PGR4's riders: bone matrices, three texels a bone):
@@ -375,6 +400,56 @@ float Dot9(float4 a, float4 b) { float4 m = Mul9(a, b); return m.x + m.y + m.z +
 bool BoolConstant(uint4 b[2], uint index) { return (b[index >> 7][(index >> 5) & 3] >> (index & 31)) & 1; }
 )";
 
+// [getweights] REGPU_NO_GET_WEIGHTS=1 (at the start): the weights are 0, as before. REGPU_CONSOLE_WEIGHTS=1: the steps between the texels
+// a shader compares stay the console's, also when the shadow map is drawn larger (wider, softer edges with lines in them).
+bool NoGetWeights()
+{
+    static const bool off = getenv("REGPU_NO_GET_WEIGHTS") != nullptr;
+    return off;
+}
+
+// Only in shaders that ask for weights: the common code above them, and so every other shader's cache, stays as it is.
+// A resolved shadow map can be drawn at twice the console's size; the four reads half a texel apart and their weights only fit together in one
+// size, so both go by the texels that are there (WOff: the size of a step in the title's texels).
+const char kWeights[] = R"(
+float2 HostSize(uint slot)
+{
+    uint w, h;
+    gtex[asuint(tbias[slot].y)].GetDimensions(w, h);
+    float2 s = float2(w, h);
+    if (tbias[slot].z > 0.0) s *= tbias[slot].zw;
+    return max(s, 1.0);
+}
+float2 WOff(uint slot)
+{
+#ifdef REGPU_CONSOLE_WEIGHTS
+    return float2(1.0, 1.0);
+#else
+    return float2(max(tinfo[slot].yz & 0xFFFFu, uint2(1, 1))) / HostSize(slot);
+#endif
+}
+float4 TWeights(uint slot, float2 uv, bool denorm, float2 texel)
+{
+    const float2 size = float2(max(tinfo[slot].yz & 0xFFFFu, uint2(1, 1)));
+    if (denorm) uv /= size;
+    return float4(frac(uv * size / WOff(slot) + texel - 0.5 + (1.0 / 512.0) / WOff(slot)), 0.0, 0.0);
+}
+)";
+
+// The reads of those textures step by the texels that are there.
+std::string ScaleWeightReads(std::string h, uint32_t slots)
+{
+    for (uint32_t slot = 0; slot < 32; slot++)
+    {
+        if (!((slots >> slot) & 1u))
+            continue;
+        const std::string was = "tbias[" + std::to_string(slot) + "].x, float2(", now = "tbias[" + std::to_string(slot) + "].x, WOff(" + std::to_string(slot) + ") * float2(";
+        for (size_t at = 0; (at = h.find(was, at)) != std::string::npos; at += now.size())
+            h.replace(at, was.size(), now);
+    }
+    return h;
+}
+
 struct Emitter
 {
     const Shader& shader;
@@ -390,6 +465,7 @@ struct Emitter
     uint32_t lastConst = 0; // and its fetch constant (a mini's own constant field is unused)
     bool saveFetchIndex = false; // minis read the index their full fetch kept (vfi), see ScanFetchIndex
     bool lastRound = false;
+    uint32_t weightSlots = 0; // [getweights] the textures whose weights the shader asks for
     int indent = 1;
 
     void Line(const std::string& s)
@@ -802,6 +878,19 @@ struct Emitter
             const std::string b = "r[" + std::to_string(f.src) + "]." + comp[(f.srcSwizzle >> 2) & 3];
             body = "{ float4 t = float4(ddx(" + a + "), ddy(" + a + "), ddx(" + b + "), ddy(" + b + ")); " +
                 DestSwizzleWrite(f.dest, f.destSwizzle, "t") + "}";
+        }
+        else if (f.opcode == 19 && pixel && f.dimension == 1 && !NoGetWeights())
+        {
+            // [getweights] getTextureWeights: where the coordinate lies between the four texels a shader compares itself (its own
+            // percentage closer filter on a shadow map). With 0 every shadow came from one texel: hard, stepped edges.
+            static const char comp[] = "xyzw";
+            const std::string reg = "r[" + std::to_string(f.src) + "].";
+            char call[200];
+            snprintf(call, sizeof(call), "TWeights(%u, float2(%s%c, %s%c), %s, float2(%.1f, %.1f))", f.constIndex, reg.c_str(), comp[f.srcSwizzle & 3],
+                reg.c_str(), comp[(f.srcSwizzle >> 2) & 3], f.denormalized ? "true" : "false", f.offsetX, f.offsetY);
+            body = std::string("{ float4 t = ") + call + "; " + DestSwizzleWrite(f.dest, f.destSwizzle, "t") + "}";
+            result.usedTextureSlots |= 1u << f.constIndex;
+            weightSlots |= 1u << f.constIndex;
         }
         else
             body = DestSwizzleWrite(f.dest, f.destSwizzle, "float4(0, 0, 0, 0)"); // other texture queries
@@ -1260,6 +1349,9 @@ float4 TFetch2D(uint slot, float3 coord, bool denorm, float bias, float2 texel)
         return ((info >> 17) & 1u) ? float4(1, 1, 1, 1) : float4(0, 0, 0, 0);
     if ((info >> 18) & 1u) uv.x = clamp(uv.x, 0.5 / texelSize.x, 1.0 - 0.5 / texelSize.x);
     if ((info >> 19) & 1u) uv.y = clamp(uv.y, 0.5 / texelSize.y, 1.0 - 0.5 / texelSize.y);
+#ifndef REGPU_NO_POINT_ROUNDING // [pointround] as in TFetchRaw
+    if ((info & 2u) != 0u) uv += (1.0 / 512.0) / texelSize;
+#endif
     if (tbias[slot].z > 0.0) uv *= tbias[slot].zw;
     // Sampler index: the filter mode (1-3 its own sampler), else the anisotropy (s4-s7), else s0.
     const uint mode = info & 3u, aniso = (info >> 20) & 7u;
@@ -1289,10 +1381,27 @@ float4 TFetch2D(uint slot, float3 coord, bool denorm, float bias, float2 texel)
 
 std::string Preamble()
 {
-    std::string h = kPreamble;
+    // [pointround] PES 2009's full-screen passes sample a quarter of a guest pixel off the centre: at twice the console's size that is the border
+    // of two texels, and the picture came out in blocks of two pixels. REGPU_NO_POINT_ROUNDING=1 (at the start): without.
+    static const std::string h = (getenv("REGPU_NO_POINT_ROUNDING") ? std::string("#define REGPU_NO_POINT_ROUNDING\n") : std::string()) +
+        // REGPU_NO_TESS=1 (at the start): a title without tessellated patches; the vertex shaders carry no copy of themselves for them
+        (getenv("REGPU_NO_TESS") ? "#define REGPU_NO_TESS\n" : "") + (SafeSwap() ? "#define REGPU_SAFE_SWAP\n" : "") + (getenv("REGPU_TEST_SWAP") ? "#define REGPU_TEST_SWAP\n" : "") + kPreamble;
     return LeanFetch() ? h + kLeanFetch : h;
 }
 } // namespace
+
+// [intelswap] On for Intel cards. REGPU_SAFE_SWAP=1 / 0 (at the start): on / off on any card. Read at the first translation.
+bool SafeSwap()
+{
+    static const bool safe = [] {
+        const char* v = getenv("REGPU_SAFE_SWAP");
+        const bool on = v && *v ? atoi(v) != 0 : PresenterAdapterVendor() == 0x8086;
+        if (on)
+            Log("shaders: byte swaps written for Intel's compiler (REGPU_SAFE_SWAP=0: as on other cards)");
+        return on;
+    }();
+    return safe;
+}
 
 // Read at first use (the renderer's root signature), not at load: a port may set it before Start.
 bool LeanFetch()
@@ -1518,9 +1627,14 @@ TranslatedShader TranslateShader(const Shader& shader)
             regs.push_back(0); // the vertex index
         for (uint32_t n : regs)
             decl += "    float4 r" + std::to_string(n) + " = 0;\n";
+        // [tess] Xenos tessellated patches (quad patch, prim 0x12): the CPU list gives each output vertex as the
+        // patch index and its grid position; the shader (a domain shader on the console) gets the patch index in
+        // r0.x and the patch-relative position in r0.yz (euro2008 goal nets).
+        h += "static float2 gTessUV = 0;\nstatic bool gTess = false;\n";
         h += "void GuestVS(uint vindex, out float4 opos, out float4 o[16], out float4 opts)\n{\n" + decl +
              "    [unroll] for (int j = 0; j < 16; j++) o[j] = 0;\n"
-             "    r0.x = float(vindex); opos = float4(0, 0, 0, 1); opts = 0; float ps = 0, regLod = 0; bool p = false; int a0 = 0, aL = 0;\n" +
+             "    r0.x = float(vindex); opos = float4(0, 0, 0, 1); opts = 0; float ps = 0, regLod = 0; bool p = false; int a0 = 0, aL = 0;\n"
+             "    if (gTess) { r0.y = gTessUV.x; r0.z = gTessUV.y; }\n" +
              std::string(e.saveFetchIndex ? "    float vfi = 0; // the index of the last full vertex fetch, for its mini fetches\n" : "");
         h += e.out;
         h += "}\n"
@@ -1547,14 +1661,17 @@ TranslatedShader TranslateShader(const Shader& shader)
              "        if (vte.y & 8u)\n            e = i;\n"
              "        else if (vte.y & 4u)\n        {\n"
              "            e = gphys.Load(vte.z + i * 4u);\n"
-             "            if (endian == 2u) e = (e >> 24) | ((e >> 8) & 0xFF00u) | ((e << 8) & 0xFF0000u) | (e << 24);\n"
-             "            else if (endian == 1u) e = ((e & 0x00FF00FFu) << 8) | ((e >> 8) & 0x00FF00FFu);\n"
+             "            if (endian == 1u || endian == 2u) e = Swap(e, endian);\n"
              "        }\n"
              "        else\n        {\n"
              "            uint a = vte.z + i * 2u;\n"
              "            uint w = gphys.Load(a & ~3u);\n"
              "            e = (a & 2u) ? (w >> 16) : (w & 0xFFFFu);\n"
+             "#ifdef REGPU_SAFE_SWAP\n"
+             "            if (endian == 1u || endian == 2u) e = SwapHalf(e);\n"
+             "#else\n"
              "            if (endian == 1u || endian == 2u) e = ((e & 0xFFu) << 8) | (e >> 8);\n"
+             "#endif\n"
              "        }\n"
              "        e += vte.w;\n"
              "    }\n"
@@ -1565,7 +1682,17 @@ TranslatedShader TranslateShader(const Shader& shader)
              "    // three rectangle corners, plain) took 15 s to compile. Plain vertices keep their\n"
              "    // own call; points and rectangles share one in a loop.\n"
              "    const bool isPoint = (vinfo.y & 2u) != 0, rect = !isPoint && (e & 0x80000000u);\n"
-             "    [branch] if (!isPoint && !rect)\n"
+             "    // [tess] patch vertex: bit 30, factor in bits 24-29, patch in 12-23, grid u in 6-11, v in 0-5\n"
+             "#ifdef REGPU_NO_TESS\n    const bool tess = false;\n#else\n"
+             "    const bool tess = !isPoint && (e & 0xC0000000u) == 0x40000000u;\n"
+             "#endif\n"
+             "    [branch] if (tess)\n"
+             "    {\n"
+             "        const float f = float(max((e >> 24) & 63u, 1u));\n"
+             "        gTess = true; gTessUV = float2(float((e >> 6) & 63u), float(e & 63u)) / f;\n"
+             "        GuestVS((e >> 12) & 0xFFFu, r.pos, r.o);\n"
+             "    }\n"
+             "    else [branch] if (!isPoint && !rect)\n"
              "        GuestVS(e, r.pos, r.o);\n"
              "    else\n"
              "    {\n"
@@ -1653,7 +1780,10 @@ TranslatedShader TranslateShader(const Shader& shader)
              "    // full-screen layers (backgrounds, fades) still span the width. Screen-space passes\n"
              "    // (no viewport transform: the title's filter and post-processing passes) are left\n"
              "    // alone: squeezing their inner vertices warped the image outside 16:9.\n"
-             "    if (flat && vwide.w > 0.5 && vwide.z < 1.0 && (vte.x & 0x30Fu) != 0x300u && abs(ndc.x) < 0.999) ndc.x *= vwide.z;\n"
+             "    // [nascarwide] A draw with a view of its own inside the screen (NASCAR 09's mirror: 512 pixels wide at 380, one triangle that\n"
+             "    // reaches past the screen, cut by the scissor) is a picture of the 16:9 area with every corner, also those past the edge.\n"
+             "    const bool ownView = (vte.x & 1u) && abs(vscale.x) * 2.0 < size.x * 0.98;\n"
+             "    if (flat && vwide.w > 0.5 && vwide.z < 1.0 && (vte.x & 0x30Fu) != 0x300u && (ownView || abs(ndc.x) < 0.999)) ndc.x *= vwide.z;\n"
              "    // Depth kept homogeneous (z * scale + offset * w, as Xenia does), not divided by w and multiplied\n"
              "    // back: the round trip moved geometry on the far plane (FH1's sky dome, z = w) a hair past it,\n"
              "    // where depth clipping dropped it (holes in the sky). vte.x bit 29: the old form (REGPU_OLD_DEPTH_W).\n"
@@ -1667,6 +1797,8 @@ TranslatedShader TranslateShader(const Shader& shader)
     }
     else
     {
+        if (e.weightSlots)
+            h += (getenv("REGPU_CONSOLE_WEIGHTS") ? std::string("#define REGPU_CONSOLE_WEIGHTS\n") : std::string()) + kWeights;
         // A shader that writes depth outputs it too (a full-screen copy restoring a scene's depth
         // into another EDRAM view, which later draws depth-test against).
         if (e.exportsDepth)
@@ -1684,7 +1816,7 @@ TranslatedShader TranslateShader(const Shader& shader)
         h += decl +
              "    float4 oC[4]; [unroll] for (int k = 0; k < 4; k++) oC[k] = 0;\n"
              "    float ps = 0, regLod = 0; bool p = false; int a0 = 0, aL = 0;\n" + inputs;
-        h += e.out;
+        h += e.weightSlots ? ScaleWeightReads(e.out, e.weightSlots) : e.out;
         // [atesta2c] alpha test as coverage (pinfo.z bit 19, renderer.cpp AlphaTestCoverage): the alpha sharpened around the
         // reference (opaque or clear except a band about a pixel wide); fwidth before any discard (needs the whole quad).
         h += "    if (pinfo.z & 0x80000u) { float ta = oC[0].a; oC[0].a = saturate((ta - pinfo2.x) / max(fwidth(ta), 0.0001) + 0.5); if (!(oC[0].a > 0.0)) discard; } // alpha test as coverage\n";
